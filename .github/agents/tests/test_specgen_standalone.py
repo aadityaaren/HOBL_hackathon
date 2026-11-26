@@ -59,6 +59,14 @@ class StandaloneSpecGenTests(unittest.TestCase):
         with self.output.open(encoding="utf-8-sig", newline="") as saved:
             return list(csv.DictReader(saved, strict=True))
 
+    def test_specgen_name_is_unique_in_discovery_directory(self):
+        matches = []
+        for profile in AGENT.parent.glob("*.agent.md"):
+            header = profile.read_text(encoding="utf-8").split("---", 2)
+            if len(header) == 3 and re.search(r"^name:\s*SpecGen\s*$", header[1], re.M):
+                matches.append(profile)
+        self.assertEqual(matches, [AGENT])
+
     def test_isolated_standard_library_execution(self):
         writer = self.root / "write_spec.py"
         writer.write_text(self.code, encoding="utf-8")
@@ -159,64 +167,107 @@ class StandaloneSpecGenTests(unittest.TestCase):
                         self.write(spec)
                     self.assertFalse(self.output.exists())
 
-    def test_library_invocations_require_an_exact_allowlist(self):
-        invocation = r"Include scenarios\windows\_library\productivity\prod_word_switchto"
+    def test_library_requires_verified_reference_and_operation(self):
         spec = self.fixture()
-        notes = invocation + "\nWord must be pinned to the taskbar."
+        invocation = r"Include scenarios\windows\_library\productivity\prod_word_switchto"
+        notes = invocation + "\nOperation: Activate the existing Word window."
         spec["actions"][0].update(actions="library", notes=notes)
-        with self.assertRaisesRegex(ValueError, "allowlisted"):
+        with self.assertRaisesRegex(ValueError, "verified Include"):
             self.write(spec)
         spec["library_actions"] = [invocation]
-        self.write(spec)
+        report = self.write(spec)
+        self.assertIs(report["Validated"], True)
         rows = self.read()
         self.assertEqual(rows[0]["actions"], "library")
         self.assertEqual(rows[0]["notes"], notes)
 
-    def test_library_reference_must_be_the_exact_first_notes_line(self):
-        invocation = r"Include scenarios\windows\_library\productivity\prod_word_switchto"
-        for notes in [
-            "", "Word must be pinned.", invocation + "_unverified",
-            invocation + " and click Edge", "Prerequisite\n" + invocation,
-            " " + invocation, invocation + " ",
-        ]:
+    def test_library_placeholder_requires_nonblank_notes(self):
+        for notes in ["", " ", "\r\n\t", None, 1]:
             for enabled in (True, False):
                 with self.subTest(notes=notes, enabled=enabled):
                     spec = self.fixture()
-                    spec["library_actions"] = [invocation]
                     spec["actions"][0].update(actions="library", notes=notes, enabled=enabled)
-                    with self.assertRaisesRegex(ValueError, "allowlisted"):
+                    with self.assertRaisesRegex(ValueError, "notes.*text"):
                         self.write(spec)
                     self.assertFalse(self.output.exists())
 
-    def test_multiple_library_rows_keep_their_own_references(self):
-        invocations = [
-            r"Include scenarios\windows\_library\productivity\prod_word_switchto",
-            r"Include scenarios\windows\_library\productivity\prod_word_open",
+    def test_multiple_library_rows_preserve_operation_text_and_destinations(self):
+        invocation = r"Include scenarios\windows\_library\test\document_operation"
+        operations = [
+            ("[text]", '=1+1, "quoted".\r\nNext paragraph.'),
+            ("[destination]", r"C:\temp\workload_document.docx"),
         ]
         spec = self.fixture()
-        spec["library_actions"] = invocations
-        for action, invocation in zip(spec["actions"], invocations):
-            action.update(actions="library", notes=invocation + "\r\nReviewer context.")
+        spec["library_actions"] = [invocation]
+        for action, (name, value) in zip(spec["actions"], operations):
+            notes = invocation + "\nOperation: Test a documented document operation.\nParams: "
+            notes += json.dumps([{"name": name, "value": value}])
+            action.update(actions="library", notes=notes)
         self.write(spec)
         rows = self.read()
         self.assertEqual([row["actions"] for row in rows[:2]], ["library", "library"])
-        self.assertEqual([row["notes"] for row in rows[:2]],
-                         [invocation + "\r\nReviewer context." for invocation in invocations])
+        for row, (name, value) in zip(rows, operations):
+            bindings = json.loads(row["notes"].split("Params: ", 1)[1])
+            self.assertEqual(bindings, [{"name": name, "value": value}])
+
+    def test_library_rejects_missing_operation_and_malformed_bindings(self):
+        invocation = r"Include scenarios\windows\_library\productivity\prod_word_switchto"
+        for suffix in [
+            "", "\nOperation: ", "\nOperation: Activate Word.\nOperation: Close Word.",
+            '\nOperation: Activate Word.\nParams: {}',
+            '\nOperation: Activate Word.\nParams: not json',
+            '\nOperation: Activate Word.\nParams:',
+            '\nOperation: Activate Word.\nParams: [{"name":"[text]","value":2}]',
+            '\nOperation: Activate Word.\nParams: [{"name":"text","value":"hello"}]',
+            '\nOperation: Activate Word.\nParams: [{"name":"[text]","value":"hello","other":1}]',
+            '\nOperation: Activate Word.\nParams: [{"name":"[text]","value":"a"},{"name":"[text]","value":"b"}]',
+            '\nOperation: Activate Word.\nParams: []\nParams: []',
+        ]:
+            with self.subTest(suffix=suffix):
+                spec = self.fixture()
+                spec["library_actions"] = [invocation]
+                spec["actions"][0].update(actions="library", notes=invocation + suffix)
+                with self.assertRaises(ValueError):
+                    self.write(spec)
+                self.assertFalse(self.output.exists())
+
+    def test_library_rejects_descriptive_only_notes_and_escaping_references(self):
+        for reference in [
+            r"Include C:\repo\scenarios\windows\_library\test\action",
+            r"Include scenarios\windows\_library\..\action",
+            r"Include scenarios\windows\_library\test\\action",
+            r"Include scenarios\windows\_library\test\..\action",
+            r"Include scenarios\macos\_library\test\action",
+        ]:
+            with self.subTest(reference=reference):
+                spec = self.fixture()
+                spec["library_actions"] = [reference]
+                spec["actions"][0].update(
+                    actions="library", notes=reference + "\nOperation: Activate Word.")
+                with self.assertRaises(ValueError):
+                    self.write(spec)
+                self.assertFalse(self.output.exists())
+        spec = self.fixture()
+        spec["actions"][0].update(actions="library", notes="Create a blank Word document.")
+        with self.assertRaisesRegex(ValueError, "verified Include"):
+            self.write(spec)
+
+    def test_library_references_cannot_be_used_on_macos(self):
+        spec = self.fixture()
+        spec["platform"] = "macOS"
+        spec["library_actions"] = [r"Include scenarios\windows\_library\test\action"]
+        with self.assertRaisesRegex(ValueError, "Windows platform"):
+            self.write(spec)
 
     def test_library_exception_does_not_allow_explicit_mouse_actions(self):
         invocation = r"Include scenarios\windows\_library\productivity\prod_word_switchto"
-        for allowlist, instruction in [
-            ([invocation], "Click the Edge preview"),
-            ([invocation], invocation),
-            ([invocation], invocation + "_unverified"),
-            ([invocation], "Library"),
-            (["Click the Edge preview"], "Click the Edge preview"),
-            (invocation, invocation),
+        for instruction in [
+            "Click the Edge preview", invocation, invocation + "_unverified",
+            "Library", "library Create a blank Word document",
         ]:
-            with self.subTest(allowlist=allowlist, instruction=instruction):
+            with self.subTest(instruction=instruction):
                 spec = self.fixture()
-                spec["library_actions"] = allowlist
-                spec["actions"][0]["actions"] = instruction
+                spec["actions"][0].update(actions=instruction, notes="Create a blank Word document.")
                 with self.assertRaises(ValueError):
                     self.write(spec)
                 self.assertFalse(self.output.exists())

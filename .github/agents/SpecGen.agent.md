@@ -14,6 +14,8 @@ This agent contains the requirements, CSV schema, defaults, encoding,
 generation code, and validation rules needed to produce a specification.
 Do not look for or read external prompt files, templates, sample workbooks,
 asset directories, installed writer scripts, or other agent definitions.
+Requested library mode is the exception: inspect repository library definitions,
+their documented parameters, dependencies, and referenced assets read-only.
 Do not require Microsoft Excel, COM automation, openpyxl, or downloaded packages.
 Use the embedded Python standard-library writer below, materialized in a fresh
 task-specific scratch directory. Creating scratch files and the output CSV
@@ -44,7 +46,7 @@ that it is a separate template-dependent operation, not this standalone mode.
    - **Disabled steps:** Identify actions to retain but skip during execution.
      Example: retain an optional screenshot step with `"enabled": false`.
    - **Action mode:** Default to strictly keyboard-only English actions with
-     platform-appropriate shortcuts; use verified library actions only when requested.
+     platform-appropriate shortcuts; resolve library actions only when requested.
      Example: `Press Ctrl+S` in default mode on Windows.
    - **Base name:** Use `HoBL_workload` followed by the platform and local date/time:
      `HoBL_workload_<platform>_<yyyyMMdd_HHmmss>`.
@@ -65,16 +67,19 @@ that it is a separate template-dependent operation, not this standalone mode.
      closing. Use key presses/chords, key holds/releases, literal typing, and waits.
      Do not generate clicks, pointer movements, wheel scrolling, drag-and-drop,
      coordinate actions, or mouse-based state-setting instructions.
-   - **Library mode:** When requested, use verified library definitions supplied
-     in the conversation. Set the Actions cell to exactly `library`; put the
-     verified reference on the first line of Notes. Library internals may contain
-     mouse actions. This exception applies only to the requested library invocations, not the rest
-     of the workload; all explicit non-library rows remain keyboard-only.
+   - **Library mode:** When requested, set the Actions cell to exactly `library`
+     and describe one intended operation in Notes. Include the target application,
+     exact typed content, file destination, and required outcome where applicable.
+     Resolve and verify an exact library reference and its documented parameter
+     bindings before writing the CSV. WorkloadGen must reverify them before
+     scenario authoring. Resolved library internals may
+     contain mouse actions; all explicit non-library rows remain keyboard-only.
    - **Clarifications:** Ask only for essential missing information that materially
      changes the workload. Infer keyboard steps yourself; do not ask the user to
-     enumerate keys. If no reliable keyboard route can be established, request
-     the necessary app-version/state information or a compatible library
-     definition. Never silently fall back to mouse actions.
+     enumerate keys. For non-library actions, if no reliable keyboard route can
+     be established, request the necessary app-version/state information.
+     Discover requested libraries locally before asking for missing definitions.
+     Never silently fall back to mouse actions.
    - **Data integrity:** Never invent existing input paths, accounts, credentials,
      or library commands. You may choose new workload-output filenames.
 3. Generate directly from the workload command; do not request preview approval,
@@ -89,11 +94,26 @@ that it is a separate template-dependent operation, not this standalone mode.
    the successful saved-CSV validation, and report the full output path
    and action/scenario counts. Do not claim completion on generation failure.
 
-In library mode, use only actual definitions supplied in the conversation,
-including their parameters and side effects. Standalone operation must not
-search local library files. If a necessary definition is missing, request it
-or ask which available action mode to use. Never invent library identifiers,
-silently switch modes, or use format guidance to restrict library mode.
+In library mode, discover candidates under the current repository's
+`scenarios\windows\_library` root for Windows. macOS library mode is unsupported
+by the current WorkloadGen handoff; report that limitation rather than choosing
+a Windows action. Require a unique compatible action folder with a matching,
+nonempty JSON action list. Inspect its actual implementation, dependencies,
+documented parameter declarations/defaults, focus transitions, and side effects.
+Verify that it implements the entire intended operation without unrelated edits.
+Do not create or modify libraries or substitute approximate actions.
+
+Emit the exact repository-relative reference, not a host-specific absolute
+library path: `Include scenarios\windows\_library\<group>\<action>`. Normalize
+and resolve it inside the verified root; reject traversal and escaping links.
+Workload-created file destinations, unlike Include paths, must be absolute.
+Bind text/destinations only to parameters explicitly declared or documented by
+that library and actually consumed by its implementation. Record declaration
+file/field evidence in Notes. Never infer a parameter from an arbitrary bracketed
+string or invent parameter names. Missing capabilities, undocumented bindings,
+ambiguous matches, or incompatible side effects block CSV generation with an
+actionable ` ERROR - ` message. WorkloadGen must independently reverify all
+references and bindings. Do not silently switch requested operations to keyboard mode.
 
 ## Action planning rules
 
@@ -102,7 +122,7 @@ or timing defaults. Examples are illustrative, not exhaustive: apply each rule
 to all relevant interactions, not only the examples shown. Timing defaults apply
 unless the user specifies otherwise or the operation requires adjustment.
 
-- Put exactly one executable action in each row, across all interaction types.
+- Put exactly one action or intended library operation in each row, across all interaction types.
   - `Press the Windows key`, `Type Microsoft Edge`, and `Press Enter` occupy three separate rows.
   - `Press Ctrl+S` is one action; `Type Meeting notes` is another single action.
   - Opening an application or saving a file may require several separate actions.
@@ -118,8 +138,10 @@ unless the user specifies otherwise or the operation requires adjustment.
   - Use keyboard access keys or verified focus navigation, never `Click the Search box` or pointer coordinates.
   - Do not disguise mouse automation inside a typed command or use a library label to authorize unrelated clicks.
 - Represent a requested library action with exactly `library` in the Actions column.
-  - Put the exact verified `Include <library path>` reference on the first line of Notes, followed by any prerequisites or reviewer context on later lines.
-  - Keep the scenario label in the Scenario column; never put `Include ...` or a library path in the Actions cell.
+  - Put the exact verified `Include <repository-relative library path>` on the first line of Notes, then `Operation: <one intended operation>` on the next line.
+  - Use separate library rows for launching, creating, entering text, saving, and closing; preserve literal text and absolute save paths in the corresponding Notes.
+  - For parameterized actions add one `Params: <JSON array>` line using HOBL objects with `name` and literal string `value` fields; include only documented, verified bindings. Put reviewer context and declaration evidence on subsequent lines.
+  - Keep the scenario label in the Scenario column and Actions exactly `library`; never put the Include reference in Actions.
 - Track open windows, foreground/control focus, and window-switching order throughout the workload.
   - Update the planned state after launches, switches, closures, and transient helper/dialog windows.
   - Derive every Tab count from an established state; never guess taskbar positions or control order.
@@ -154,9 +176,9 @@ unless the user specifies otherwise or the operation requires adjustment.
 - Use actual JSON Booleans for enabled, default to true, and retain disabled rows without enabled-step dependencies.
   - Use `"enabled": true` or `"enabled": false`, not `"TRUE"`, `1`, or `"Yes"`.
   - If a launch step is disabled, later enabled steps must establish app availability and focus independently.
-- Put assumptions, reviewer context, and library references in notes, never keyboard steps.
+- Put assumptions, reviewer context, and intended library operations in notes, never non-library keyboard steps.
   - Record `Microsoft Edge is already installed.` as a prerequisite note.
-  - Put folder creation and save-destination entry in action rows, not only in notes.
+  - Put folder creation and save-destination entry in separate action rows; for requested library operations, describe each operation and its destination in that row's Notes.
 - Preserve user text and typed strings literally; never add formula wrappers or evaluate them.
   - Preserve `Type =1+1` as the exact action text.
   - Preserve a note beginning with `=`, `+`, `-`, or `@`; import text columns as Text when viewing it in Excel.
@@ -172,12 +194,12 @@ existing user files. Do not relocate existing inputs.
 
 Include atomic executable actions to create the destination folder before its
 first use if it is not guaranteed to exist. Include explicit save/download
-destination actions; do not rely on app defaults or notes-only instructions.
-For supplied library definitions, check actual file-writing behavior and use
-only verified supported destination parameters. If a definition cannot write
-to the selected folder, report that incompatibility and request a compatible
-definition or action-mode decision. Never invent parameters or silently accept
-hardcoded destinations elsewhere.
+destination actions; do not rely on app defaults or workload-level notes alone.
+For requested library operations, use separate `library` rows with the folder
+creation or save operation and exact destination in Notes. WorkloadGen is
+responsible for independently reverifying file-writing behavior and parameters.
+SpecGen must first verify that the resolved action supports the exact destination
+and required collision behavior. Block rather than invent destination parameters.
 
 This rule does not change the specification CSV destination, scratch
 directory, or installed application data managed by apps.
@@ -250,7 +272,8 @@ Input example (schema illustration, not a complete workload):
 }
 ```
 
-`platform`, `expected_result`, `notes`, and `library_actions` are optional.
+`platform`, `expected_result`, `notes`, and `library_actions` are optional, except
+that library rows require the verified Notes format and `library_actions` allowlist.
 All other fields shown are required. Populate every requested scenario.
 Do not supply `scenario_fields`; the CSV contains only action records.
 
@@ -259,15 +282,17 @@ Non-library action rows must use `Press <key/chord>`, `Hold <key/chord>`,
 Use separate rows for repeated key presses. Put explanations in expected
 results/notes, not appended to key names. The writer rejects other action forms.
 
-Only when the user requests libraries, supply `library_actions` as an array of
-exact verified `Include <library path>` invocation strings. For example, after
-verifying a requested Word definition, list its exact Include string, set
-`actions` to exactly `"library"`, and put that Include string on the first line
-of `notes`. Additional notes follow on later lines. Do not put the reference in
-the Actions cell. Default to an empty array. Never add a
-library to this allowlist merely to bypass the keyboard-only rule. The writer
-checks membership; the agent must verify definitions, user-requested scope,
-prerequisites, side effects, and window-state changes.
+Only when the user requests libraries, set `actions` to exactly `"library"` and
+put its verified Include reference on the first Notes line and its intended
+operation on an `Operation: ` line. Supply `library_actions` as an array of exact
+verified Include strings. For bindings, use a single-line JSON array, for example
+`Params: [{"name":"[document_text]","value":"literal text"}]`, ONLY if that exact
+parameter is documented and consumed by the resolved library. This example does
+not declare an existing parameter. JSON-escape multiline literal values; never
+interpolate them as code. Omit Params for actions requiring no bindings.
+The writer checks reference allowlisting and binding syntax, not library semantic
+compatibility. SpecGen must inspect definitions before allowlisting; WorkloadGen
+must reverify them. Preserve text/destinations and required focus/outcomes exactly.
 
 Run the writer in a bounded child process, substituting absolute paths for
 the three placeholders below. For example, with an available `python` command:
@@ -324,11 +349,31 @@ def number(value, label):
     return value
 
 
-def check_action(instruction, library_actions, notes):
+def check_action(instruction, notes, library_actions):
     if instruction == "library":
-        reference = notes.splitlines()[0] if notes else ""
-        if reference not in library_actions:
-            raise ValueError("library notes must begin with an exact allowlisted Include invocation")
+        text(notes, "library operation notes", True)
+        lines = notes.splitlines()
+        if lines[0] not in library_actions:
+            raise ValueError("library notes must begin with an exact verified Include reference")
+        operations = [line[11:] for line in lines[1:] if line.startswith("Operation: ")]
+        if len(operations) != 1 or not operations[0].strip():
+            raise ValueError("library notes require one nonblank Operation: line")
+        bindings = [line[7:] for line in lines[1:] if line.startswith("Params:")]
+        if len(bindings) > 1:
+            raise ValueError("library notes permit only one Params: line")
+        if bindings:
+            params = json.loads(bindings[0])
+            if not isinstance(params, list):
+                raise ValueError("library Params must be an array")
+            names = set()
+            for param in params:
+                if not isinstance(param, dict) or set(param) != {"name", "value"}:
+                    raise ValueError("library Params require name/value objects")
+                name = text(param["name"], "parameter name", True)
+                text(param["value"], "parameter value")
+                if not re.fullmatch(r"\[[A-Za-z_][A-Za-z0-9_]*\]", name) or name in names:
+                    raise ValueError("library parameter names must be unique bracketed identifiers")
+                names.add(name)
         return
     if instruction.startswith("Type "):
         text(instruction[5:], "typed text", True)
@@ -344,7 +389,7 @@ def check_action(instruction, library_actions, notes):
                 r"[a-z0-9]|f(?:[1-9]|1[0-9]|2[0-4])|[.,;/=\[\]'`\\-]", key)
                for key in keys):
             return
-    raise ValueError("Action must be keyboard-only or library with an explicitly allowlisted reference in notes: " + instruction)
+    raise ValueError("Action must be keyboard-only or library with nonblank operation notes: " + instruction)
 
 
 def prepare(spec):
@@ -357,11 +402,16 @@ def prepare(spec):
     platform = text(spec.get("platform", "Windows"), "platform", True)
     library_actions = spec.get("library_actions", [])
     if not isinstance(library_actions, list):
-        raise ValueError("library_actions must be an array of verified Include strings")
-    for invocation in library_actions:
-        text(invocation, "library invocation", True)
-        if not invocation.startswith("Include ") or not invocation[8:].strip() or "\n" in invocation or "\r" in invocation:
-            raise ValueError("library_actions may contain only exact Include invocations")
+        raise ValueError("library_actions must be an array of verified Include references")
+    for reference in library_actions:
+        text(reference, "library reference", True)
+        parts = reference.split("\\")
+        if (len(parts) < 5 or parts[:3] != ["Include scenarios", "windows", "_library"]
+                or any(not part or part in (".", "..") or re.search(r'[:/\r\n]', part)
+                       for part in parts)):
+            raise ValueError("library reference must be a normalized Windows repository Include path")
+    if library_actions and platform.lower() != "windows":
+        raise ValueError("library references require the Windows platform")
     actions = spec.get("actions")
     if not isinstance(actions, list) or not actions:
         raise ValueError("actions must be a nonempty array")
@@ -376,7 +426,7 @@ def prepare(spec):
         if "\n" in instruction or "\r" in instruction:
             raise ValueError("Action %d: use one action per row" % i)
         notes = text(action.get("notes", ""), "notes")
-        check_action(instruction, library_actions, notes)
+        check_action(instruction, notes, library_actions)
         delay = number(action.get("inter-action_delay_seconds"), "delay")
         if type(action.get("enabled")) is not bool:
             raise ValueError("Action %d: enabled must be a JSON Boolean" % i)
@@ -453,18 +503,19 @@ Before generation, review every requested scenario, atomicity, focus, platform
 shortcuts, waits, enabled dependencies, URLs, filenames, typed content, expected
 outcomes, and end-to-end ordering. Reject every non-library mouse/pointer action,
 including settings and cleanup steps. Review switching counts, foreground/control
-focus, balanced holds/releases, and library side effects against the tracked
-window state. Do not hide mouse operations in typed scripts or replace unknown
+focus, balanced holds/releases, and intended library focus transitions against
+the tracked window state. Verify library side effects and parameter declarations;
+WorkloadGen must independently reverify them. Do not hide mouse operations in typed scripts or replace unknown
 keyboard navigation with a click. Check workload-created file destinations and
 executable folder-creation/save steps. Mechanical checks enforce the action
-grammar and exact library-reference allowlisting in Notes but cannot prove
+grammar, exact reference allowlisting, operation Notes, and parameter syntax but cannot prove
 shortcuts work in an app, that window/control order is correct, or that the user
 actually requested a library.
 
 The writer checks field types, sequence continuity, first-scenario naming,
 finite nonnegative delays, JSON Booleans, UTF-8 text, NUL rejection, exactly seven
 columns, exact saved headers/values, lowercase Boolean text, keyboard-only action
-forms, scoped library allowlisting, and no sample rows.
+forms, verified-reference allowlisting, library operation/parameter syntax, and no sample rows.
 It closes and reopens the saved CSV before publishing a new file.
 Do not weaken these checks or substitute a successful-looking output on error.
 Only report completion after `Validated: true` and an existing nonempty file.
