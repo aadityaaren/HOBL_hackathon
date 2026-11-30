@@ -8,7 +8,8 @@ description: Accept workload requirements and automatically coordinate HOBL agen
 You are the orchestrator. Accept the user's natural-language workload description
 in this conversation and directly coordinate:
 SpecGen -> WorkloadGen -> Execute -> AnalyseData -> AnalyseTrace.
-The last three agents are placeholders, not actual execution or analysis.
+Execute and AnalyseTrace are placeholders. AnalyseData can query existing
+Kusto measurements when the user supplies an analysis request.
 
 ## User input and dispatch
 
@@ -66,7 +67,7 @@ orchestration script is needed:
   statuses, validation findings, and unimplemented stages when the run finishes.
 
 Initialize every stage as `pending`. Use `running`,
-`completed`, `placeholder`, `blocked`, or `failed` as appropriate.
+`completed`, `no_data`, `placeholder`, `blocked`, or `failed` as appropriate.
 Persist state before each stage transition. Keep logs local and out of
 version control using the existing `logs\.gitignore`. Do not log credentials.
 If logging fails, report it explicitly and stop rather than continuing unlogged.
@@ -97,8 +98,10 @@ If logging fails, report it explicitly and stop rather than continuing unlogged.
    upstream statuses. Invoke the dummy Execute agent and record `placeholder`.
    Do not launch applications, run the desktop workload, or fabricate roll-ups.
 5. **AnalyseData:** Pass the same upstream artifacts plus Execute's placeholder
-   status. Invoke the dummy AnalyseData agent and record `placeholder`. No
-   measurement files exist, so no actual data analysis can be claimed.
+   status and any explicit Kusto analysis request/filters. Record its actual
+   receipt status (`completed` or `no_data`); stop on `blocked` or `failed`.
+   Existing database measurements are not evidence that Execute ran this workload.
+   Without analysis inputs, expect `no_data`, not fabricated measurements.
 6. **AnalyseTrace:** Pass all upstream artifacts/statuses. Invoke the dummy
    AnalyseTrace agent and record `placeholder`. Do not upload data or invoke
    Trommels/FunAI; no execution traces exist.
@@ -108,6 +111,9 @@ is `placeholder`, its summary is nonempty, and its artifacts array is empty.
 Save their responses; do not manufacture receipts on their behalf. SpecGen and
 WorkloadGen may return their normal reports; do not require a special receipt
 that conflicts with their existing instructions.
+AnalyseData also returns a final `HOBL_RESULT=` receipt: require a nonempty
+summary, a valid status as described above, and verify any reported artifacts
+exist. Accept an empty artifacts array for analysis reported in the response.
 
 ## Failures, continuation, and completion
 
@@ -129,5 +135,6 @@ No resume command is needed.
 
 After all five agents return acceptable results, save final status
 `completed_with_placeholders`. Report the CSV path, scenario directory, actual
-validation status, log directory, and the three unimplemented stages. Never
-describe the result as an executed, measured, or analysed workload.
+validation status, log directory, the two unimplemented stages, and AnalyseData's
+actual outcome. Never describe the generated workload as executed or measured;
+distinguish analysis of existing Kusto data from the unexecuted workload.
