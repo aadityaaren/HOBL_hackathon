@@ -8,10 +8,10 @@ BIN_DIR="/Users/Shared/hobl_bin"
 # Helper function for error checking
 check_status() {
     if [ $? -ne 0 ]; then
-        log " ERROR - $1 failed"
+        echo " ERROR - $1 failed"
         exit 1
     fi
-    log "$1 successful"
+    echo "$1 successful"
 }
 
 # Create assets folder if it does not exist
@@ -48,6 +48,12 @@ rm $BIN_DIR/ScreenServer_osx-arm64.zip
 echo "Installing brightness utility..."
 cp ./brightness $BIN_DIR/brightness
 chmod +x $BIN_DIR/brightness
+
+# Install remote.app
+echo "Installing remote.app..."
+mkdir -p $BIN_DIR/remote
+cp -R ./remote.app $BIN_DIR/remote
+chmod -R 755 $BIN_DIR/remote/remote.app
 
 # Install certificates
 echo "Installing certificates..."
@@ -111,7 +117,7 @@ PAYLOAD1='{"method": "PluginLoad","params":["InputInject", "InputInject.Applicat
 # === PAYLOAD 2 ===
 PAYLOAD2='{"method": "StartJobWithNotification", "params": [null, null, "bash", "High", "-c \"ls ~/Documents\""], "jsonrpc": "2.0", "id": "1"}'
 # === PAYLOAD 3 ===
-PAYLOAD3='{"method": "PluginCallMethod", "params": ["InputInject", "MoveBy", 10, 10], "jsonrpc": "2.0", "id": "1"}'
+PAYLOAD3='{"method": "PluginCallMethod", "params": ["InputInject", "MoveBy", 10, 10, false], "jsonrpc": "2.0", "id": "1"}'
 # === PAYLOAD 4 ===
 PAYLOAD4='{"method": "StartJobWithNotification", "params": [null, null, "bash", "High", "-c \"ls ~/Downloads\""], "jsonrpc": "2.0", "id": "1"}'
 
@@ -164,6 +170,16 @@ if [ ! -x /opt/homebrew/bin/brew ]; then
 fi
 echo "Homebrew verified at /opt/homebrew/bin/brew"
 eval "$(/opt/homebrew/bin/brew shellenv)"
+
+# Install libpng
+echo "Installing libpng"
+brew install libpng
+check_status "libpng installation"
+
+# Install jpeg-turbo
+echo "Installing jpeg-turbo"
+brew install jpeg-turbo
+check_status "jpeg-turbo installation"
 
 # Install ffmpeg
 echo "Installing ffmpeg"
