@@ -30,11 +30,11 @@ class StandaloneSpecGenTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
         self.source = self.root / "workload.json"
-        self.output = self.root / "output.csv"
+        self.output = self.root / "ecommerce_office.csv"
 
     def fixture(self, count=4):
         return {
-            "workload_name": "HoBL_workload",
+            "workload_name": "ecommerce_office",
             "actions": [
                 {
                     "sequence": i,
@@ -93,7 +93,7 @@ class StandaloneSpecGenTests(unittest.TestCase):
         self.assertIs(report["Validated"], True)
         self.assertEqual((report["ActionCount"], report["ScenarioCount"]), (4, 2))
         self.assertEqual(report["Platform"], "Windows")
-        self.assertRegex(report["WorkloadName"], r"^HoBL_workload_Windows_\d{8}_\d{6}$")
+        self.assertEqual(report["WorkloadName"], "ecommerce_office")
         self.assertGreater(self.output.stat().st_size, 0)
         self.assertEqual(list(self.root.glob(".specgen-*")), [])
 
@@ -133,12 +133,12 @@ class StandaloneSpecGenTests(unittest.TestCase):
         report = self.write(spec)
         self.assertEqual(report["ActionCount"], 60)
         self.assertEqual(report["Platform"], "macOS")
-        self.assertRegex(report["WorkloadName"], r"^HoBL_workload_macOS_\d{8}_\d{6}$")
+        self.assertEqual(report["WorkloadName"], "ecommerce_office")
         self.assertEqual(len(self.read()), 60)
 
-    def test_keyboard_switch_sequence_and_literal_typing(self):
+    def test_self_contained_key_actions_and_literal_typing(self):
         instructions = [
-            "Hold Alt", "Press Tab", "Press Tab", "Release Alt",
+            "Press Tab", "Press Tab",
             "Press Ctrl+L", "Type Click the Search box", "Wait 0.5 seconds",
             "Press Command+Shift+S", "Press the Windows key",
         ]
@@ -147,6 +147,17 @@ class StandaloneSpecGenTests(unittest.TestCase):
             row["actions"] = instruction
         self.write(spec)
         self.assertEqual([row["actions"] for row in self.read()], instructions)
+
+    def test_cross_call_key_state_instructions_are_rejected(self):
+        for instruction in ["Hold Shift", "Release Shift", "Hold Control", "Release Control"]:
+            for platform in ["Windows", "macOS"]:
+                with self.subTest(instruction=instruction, platform=platform):
+                    spec = self.fixture()
+                    spec["platform"] = platform
+                    spec["actions"][0]["actions"] = instruction
+                    with self.assertRaisesRegex(ValueError, "keyboard-only"):
+                        self.write(spec)
+                    self.assertFalse(self.output.exists())
 
     def test_mouse_vague_and_joined_actions_are_rejected(self):
         instructions = [
@@ -252,12 +263,27 @@ class StandaloneSpecGenTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "verified Include"):
             self.write(spec)
 
-    def test_library_references_cannot_be_used_on_macos(self):
+    def test_windows_library_references_cannot_be_used_on_macos(self):
         spec = self.fixture()
         spec["platform"] = "macOS"
         spec["library_actions"] = [r"Include scenarios\windows\_library\test\action"]
-        with self.assertRaisesRegex(ValueError, "Windows platform"):
+        with self.assertRaisesRegex(ValueError, "same-platform"):
             self.write(spec)
+
+    def test_same_platform_libraries_include_root_actions_and_macos(self):
+        for platform, token in [("Windows", "windows"), ("macOS", "macos")]:
+            with self.subTest(platform=platform):
+                spec = self.fixture()
+                spec["platform"] = platform
+                reference = "Include scenarios\\" + token + r"\_library\run_command"
+                spec["library_actions"] = [reference]
+                spec["actions"][0].update(
+                    actions="library",
+                    notes=reference + "\nOperation: Launch the requested application.")
+                output = self.root / platform / "ecommerce_office.csv"
+                report = self.write(spec, output)
+                self.assertIs(report["Validated"], True)
+                self.assertEqual(report["Platform"], platform)
 
     def test_library_exception_does_not_allow_explicit_mouse_actions(self):
         invocation = r"Include scenarios\windows\_library\productivity\prod_word_switchto"
@@ -285,13 +311,46 @@ class StandaloneSpecGenTests(unittest.TestCase):
             self.write(spec)
         self.assertFalse(self.output.exists())
 
-    def test_platform_name_is_filename_safe_without_changing_metadata(self):
+    def test_platform_does_not_change_user_supplied_name(self):
         spec = self.fixture()
         spec["platform"] = " Example OS / Test:*? "
         report = self.write(spec)
         self.assertEqual(report["Platform"], spec["platform"])
-        self.assertRegex(
-            report["WorkloadName"], r"^HoBL_workload_Example_OS_Test__\d{8}_\d{6}$")
+        self.assertEqual(report["WorkloadName"], "ecommerce_office")
+        self.assertEqual(Path(report["OutputPath"]).name, "ecommerce_office.csv")
+
+    def test_user_supplied_name_is_preserved_at_length_boundaries(self):
+        for name in ["a", "Office_Browse", "a" * 31]:
+            with self.subTest(name=name):
+                spec = self.fixture()
+                spec["workload_name"] = name
+                output = self.root / (name + ".csv")
+                report = self.write(spec, output)
+                self.assertEqual(report["WorkloadName"], name)
+                self.assertEqual(Path(report["OutputPath"]), output)
+                self.assertTrue(output.is_file())
+
+    def test_invalid_workload_names_are_rejected_without_output(self):
+        for name in [
+            None, "", " ", 1, True, "a" * 32, "1office", "office-browse",
+            "office browse", " office", "office ", "office\n", "../office",
+            r"folder\office", "caf\u00e9", "class", "None",
+        ]:
+            with self.subTest(name=name):
+                spec = self.fixture()
+                spec["workload_name"] = name
+                with self.assertRaisesRegex(ValueError, "workload_name"):
+                    self.write(spec)
+                self.assertFalse(self.output.exists())
+                self.assertEqual(list(self.root.glob(".specgen-*")), [])
+
+    def test_output_stem_must_exactly_match_user_supplied_name(self):
+        for stem in ["other", "Ecommerce_office", "ecommerce_office_Windows"]:
+            with self.subTest(stem=stem):
+                output = self.root / "uncreated" / (stem + ".csv")
+                with self.assertRaisesRegex(ValueError, "exactly match workload_name"):
+                    self.write(self.fixture(), output)
+                self.assertFalse(output.parent.exists())
 
     def test_existing_output_is_unchanged(self):
         self.output.write_bytes(b"existing user file")
@@ -352,7 +411,7 @@ class StandaloneSpecGenTests(unittest.TestCase):
             lambda s: s["actions"][0].update({"inter-action_delay_seconds": float("inf")}),
             lambda s: s["actions"][0].pop("inter-action_delay_seconds"),
             lambda s: s.update(platform=""),
-            lambda s: s.update(workload_name="wrong"),
+            lambda s: s.pop("workload_name"),
         ]
         for i, mutate in enumerate(mutations):
             with self.subTest(case=i):
@@ -365,7 +424,7 @@ class StandaloneSpecGenTests(unittest.TestCase):
                 self.assertEqual(list(self.root.glob(".specgen-*")), [])
 
     def test_nested_output_directory_is_created(self):
-        output = self.root / "new directory" / "spec.csv"
+        output = self.root / "new directory" / "ecommerce_office.csv"
         result = self.write(self.fixture(), output)
         self.assertTrue(output.is_file())
         self.assertIs(result["Validated"], True)

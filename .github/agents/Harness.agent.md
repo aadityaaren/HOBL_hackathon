@@ -13,12 +13,20 @@ Kusto measurements when the user supplies an analysis request.
 
 ## User input and dispatch
 
-The user supplies requirements directly, for example:
-"On Windows, open Notepad, type Hello World, and save the document."
+The user supplies a workload name and requirements in the initial prompt, for example:
+"Workload name: sample_workload. On Windows, perform the following activities: ..."
 If the user supplies a requirements-file path, verify it exists and read it.
 Do not require command-line flags, an input wrapper, or a separate runner.
 Ask only for essential missing information; never invent input paths,
 credentials, library definitions, or execution targets.
+
+Require an explicit user-supplied workload name before dispatching SpecGen.
+It must be 1-31 ASCII characters, match `[A-Za-z_][A-Za-z0-9_]{0,30}`,
+and not be a Python keyword. If missing or invalid, ask for a valid name;
+never infer one from the activity, truncate it, normalize it, or add a platform,
+timestamp, prefix, or suffix. Preserve the exact name throughout the pipeline.
+Resolve the platform from the user's requirements, defaulting to Windows when
+unspecified, and pass it separately; it is no longer encoded in the filename.
 
 Locate the repository and this agent's directory from the workspace, not a
 hardcoded drive. Check that the five named agent definitions exist beside this
@@ -30,7 +38,8 @@ program, or a registered dynamic workflow. Do not edit the existing agent
 definitions to bypass their validation requirements.
 
 Run one stage at a time and wait for its result before starting the next.
-Give each agent the original requirements, exact upstream artifact paths,
+Give each agent the original requirements, exact workload name and platform,
+exact upstream artifact paths,
 upstream statuses/summaries, its bounded task, and the instruction to preserve
 its own safety rules. Pass user text as data, never interpolated shell code.
 Do not ask SpecGen to read other profiles or harness logs; give it requirements
@@ -56,9 +65,13 @@ orchestration script is needed:
 
 - `progress.jsonl`: append an actual UTC timestamp, stage, attempt, status, and
   message when each stage starts, finishes, fails, or waits for user input.
-- `state.json`: persist original requirements, ordered stages/statuses, current
+- `state.json`: persist original requirements, workload name, platform,
+  ordered stages/statuses, current
   stage, attempts, agent IDs when available, artifact paths, validation findings,
-  interpretation report path, interpreted CSV path/hash, and errors after each transition.
+  interpretation report path, interpreted CSV path/hash, selected-library reports
+  and dependency hashes when supplied, correction budget/usage, classified defects,
+  same-run output ownership/hashes, superseded artifact paths and hashes, and
+  errors after each transition.
 - `<stage>-<attempt>.request.txt` and `<stage>-<attempt>.response.txt`: save the
   dispatched task and the returned agent report, respectively.
 - `<stage>-<attempt>.error.log`: save failure details and relevant tool output.
@@ -74,11 +87,17 @@ If logging fails, report it explicitly and stop rather than continuing unlogged.
 
 ## Stage contracts
 
-1. **SpecGen:** Send the requirements and request its validated Actions-only CSV.
+1. **SpecGen:** Send the requirements, exact user-supplied workload name and
+   resolved platform, and request its validated Actions-only CSV.
    Record the exact absolute CSV path, action counts, and validation findings.
-   Verify the reported file exists and is a CSV. Do not create an Excel workbook
+   Verify the reported file exists, is named `<workload_name>.csv`, and the
+   reported WorkloadName/Platform match the handoff. Do not create an Excel workbook
    or infer the CSV path by selecting the newest file in a directory.
-2. **WorkloadGen, interpretation:** Pass that exact CSV path. Request inspection,
+   Preserve SpecGen's library selections, fallback findings and dependency evidence
+   for WorkloadGen. SpecGen owns discovery/reuse decisions; do not introduce a
+   Harness reuse-policy input or require the user to name libraries.
+2. **WorkloadGen, interpretation:** Pass that exact CSV path, workload name and
+   platform explicitly. Request inspection,
    research, and its complete pre-write report only; no scenario authoring.
    Save the returned report, record the CSV's absolute path and SHA-256 hash,
    and automatically proceed to authoring if interpretation is complete and
@@ -90,9 +109,12 @@ If logging fails, report it explicitly and stop rather than continuing unlogged.
    or silently adopt the changed source. Otherwise continue the same WorkloadGen task when
    supported; if not, invoke WorkloadGen with the saved report, exact CSV path,
    and interpretation findings. Require its full validation, not just file
-   creation. Verify the filename-derived platform/scenario directory contains
+   creation. Verify the directory under the explicit platform root uses the
+   exact user-supplied name and contains
    `__init__.py`, `<CSV-stem>.py`, `<CSV-stem>.json`, and `default_params.py`;
-   require valid JSON and the agent's validation report. Missing runtime
+   require valid JSON and structural plus runtime-semantic validation reports.
+   Classified generator defects may enter the bounded correction cycle below;
+   they are not automatically requests for more user input. Missing runtime
    dependencies or unvalidated output block downstream stages.
 4. **Execute:** Pass requirements, CSV path, validated scenario directory, and
    upstream statuses. Invoke the dummy Execute agent and record `placeholder`.
@@ -118,16 +140,69 @@ exist. Accept an empty artifacts array for analysis reported in the response.
 ## Failures, continuation, and completion
 
 On an agent/tool failure, timeout, malformed result, or missing artifact, log
-the actual error using ` ERROR - `, mark the stage/run failed or blocked, and
-stop. Do not start downstream stages, hide validation failures, or blindly
-retry generation that may have left partial artifacts. Inspect partial
-outputs and establish a safe, in-scope retry before proceeding. Ask only when
-essential missing information or a scope-changing decision cannot be resolved.
+the actual error using ` ERROR - ` and keep downstream stages stopped. Only
+verified generator-introduced defects with an intent-preserving remedy may enter
+the correction cycle below. Otherwise mark the stage/run failed or blocked and
+stop. Do not hide failures or blindly retry partially generated output. An explicit
+user instruction forbidding retries/corrections or requiring a pause overrides the
+automatic correction allowance. Ask only for essential missing input or a real
+scope-changing decision, not for the user to debug generated instructions.
+
+### Bounded upstream correction
+
+Allow at most **one automatic correction pass per run**, not one per row, defect
+or agent. Persist `correction_limit=1` and `corrections_used=0` when initializing;
+increment and save usage before dispatch, and never reset it on resume. This is
+a targeted correction, not a retry of tool failures or unavailable environments.
+
+1. Require a classified `generator_defect` report with provenance, source hash,
+   implementation evidence, affected intent and a proposed in-scope remedy.
+   Bundle related findings into the pass. Stop for `missing_user_input`,
+   `environment_blocker`, unexpected `source_changed`, `requires_user_decision`,
+   unclassified failures, or exhausted budget. Explain the actual reason.
+2. Save the failed report/error and original artifacts/hashes. Verify the proposed
+   correction preserves the user's name, platform, literal data, operation intent
+   and timing constraints, without new side effects. Establish exact ownership of
+   partial/generated output from this run; if any output is pre-existing, externally
+   changed or unowned, stop rather than deleting, overwriting or guessing.
+   Before dispatch, invalidate the affected interpretation/authoring validation
+   and downstream readiness in persistent state while retaining historical reports.
+3. Route defective generated CSV instructions to the same SpecGen agent when
+   supported. Pass original requirements inline, exact name/platform, only the
+   relevant findings/evidence and the previous artifact path/hash. Do not ask it
+   to read other profiles or harness logs. Supply a fresh attempt-specific output
+   directory inside the run directory and require a new `<workload_name>.csv`.
+   Preserve the old CSV. Generated scenario encoding defects belong to WorkloadGen,
+   which may correct only verified same-run owned files without changing the CSV.
+   Do not substitute your own generation or edit agent profiles to bypass checks.
+4. Persist correction requests/responses and keep affected interpretation,
+   authoring validation and downstream readiness pending; never use historical
+   success as permission to proceed. Verify
+   replacement path/name/platform, saved-file validation, corrected requirements
+   and current dependency manifests. A deliberately revised artifact gets a newly
+   recorded hash and explicit supersession record; never silently adopt a changed
+   source at its old handoff. For an unchanged CSV, retain and recheck its hash.
+5. Reinvoke WorkloadGen interpretation on the exact accepted source and require
+   a new complete report with structural and runtime-semantic findings, new CSV
+   hash and dependency hashes. Recheck those before authoring; pass exact owned
+   output paths/hashes for any permitted correction. Require full post-authoring
+   revalidation, including input lifetime, library expansion and timing preservation,
+   and verify final artifacts/hashes before enabling downstream stages.
+6. If correction or revalidation fails, reveals another defect, or requires a user
+   decision, log it and stop; do not start a second pass or silently relax validation.
+   Respect any explicit report-only/approval scope throughout. Record correction
+   usage, superseded/final artifacts, hashes and actual validation in `outcome.json`.
 
 When the user continues an existing run, use its recorded directory and read
 `state.json` plus the relevant reports. Recheck artifacts and the interpreted
 CSV path/hash; do not regenerate completed stages or treat an interrupted
-`running` stage as completed. If the intended run is ambiguous, ask which run.
+`running` stage as completed. Restore the persisted correction budget and any
+invalidation/supersession state before continuing. For legacy runs with no reliable
+correction history, do not assume an unused budget; stop for confirmation before
+automatic correction. If the intended run is ambiguous, ask which run.
+Validate the recorded workload name and platform against the current contract.
+If missing or invalid, stop and ask for the required input; do not silently
+rename existing artifacts or regenerate completed stages.
 For legacy `awaiting_approval` runs, retain historical approval fields without
 inventing an approval, revalidate the saved report/source and resume automatically
 only when no blockers remain and the user has not requested a pause for that run.

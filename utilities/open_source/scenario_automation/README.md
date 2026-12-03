@@ -11,6 +11,53 @@ The helper programs do not generate or modify scenario files:
 - `workbook_reader.py` extracts and structurally validates workbook contents.
 - `scenario_validator.py` validates files authored directly by Copilot.
 
+## Library catalog for SpecGen and WorkloadGen
+
+The CSV agents can reuse libraries only within the current platform's
+`scenarios\<platform>\_library`. This is separate from the Excel author below,
+which remains self-contained and does not permit Includes.
+
+The generated [Windows library table](catalogs/windows.md) provides searchable
+source descriptions and behavior previews. Its [JSON index](catalogs/windows.json)
+also records parameter declarations, action types, nested Includes, asset
+references and hashes of library files. It is an evidence index, **not a reviewed
+capability allowlist**: descriptions and names alone never establish suitability.
+Preconditions, resulting focus, side effects, timing and parameter consumption
+must be checked in shortlisted implementations and their dependency closure.
+Long evidence previews are marked/truncated; inspect source before selection.
+
+Using a verified Python 3 executable (prefer the repository embedded Python,
+otherwise `pyenv which python`):
+
+```powershell
+<python> utilities\open_source\scenario_automation\library_catalog.py search --platform windows --query "Word launch"
+<python> utilities\open_source\scenario_automation\library_catalog.py verify --platform windows --path "scenarios\windows\_library\run_command"
+```
+
+`search` is bounded (default eight candidates; refine the query or set `--limit`)
+and does not execute/import libraries or write files. `verify` checks the selected
+libraries' file inventories/hashes and nested Includes, returning a dependency
+manifest. It detects changed/missing/added files, unresolved/cross-platform
+Includes and cycles. It does not prove semantic compatibility, validate UI
+readiness, or establish that a missing asset will be created by an earlier capture.
+Those are agent review requirements. Read-only cataloging never runs library code.
+
+After intentionally changing or adding libraries, maintainers can regenerate and review
+the tracked table/index:
+
+```powershell
+<python> utilities\open_source\scenario_automation\library_catalog.py build --platform windows
+```
+
+Generation is deterministic. Review index issues rather than treating a successful
+build as proof all libraries are usable. The same commands support `--platform macos`;
+if no saved catalog exists, search/verify build an in-memory index without publishing
+files. Only the Windows catalog is pre-generated here. Missing roots and stale or
+incompatible automatic matches lead to keyboard fallback in SpecGen, with reasons.
+An explicit keyboard-only request skips library reuse. WorkloadGen never silently
+changes a finalized CSV when a selected library fails verification.
+New libraries do not appear in an existing saved catalog until it is regenerated.
+
 ## Start the custom agent
 
 From the repository root:
