@@ -1,6 +1,6 @@
 # HOBL Scenario Automation
 
-This folder contains read-only helpers and the standard workbook template used by the `hobl-scenario-author` Copilot CLI custom agent.
+This folder contains read-only helpers and the standard workbook template used by the `workloadgen` Copilot CLI custom agent.
 
 ## Scope
 
@@ -18,7 +18,7 @@ From the repository root:
 ```text
 copilot
 /restart
-/agent hobl-scenario-author
+/agent workloadgen
 ```
 
 Then provide the workbook:
@@ -27,14 +27,14 @@ Then provide the workbook:
 Generate a HOBL scenario from @C:\path\to\scenario.xlsx
 ```
 
-`hobl-scenario-author` is a **custom agent**, not a skill. Do not run
-`skill(hobl-scenario-author)` or `/skills hobl-scenario-author`.
+`workloadgen` is a **custom agent**, not a skill. Do not run
+`skill(workloadgen)` or `/skills workloadgen`.
 
 After adding or changing the agent file, use `/restart` or exit and reopen
 Copilot CLI before selecting it. You can also start it directly:
 
 ```powershell
-copilot --agent hobl-scenario-author --prompt `
+copilot --agent workloadgen --prompt `
     "Generate a HOBL scenario from @C:\path\to\scenario.xlsx"
 ```
 

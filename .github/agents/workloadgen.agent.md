@@ -1,14 +1,14 @@
 ---
-name: hobl-scenario-author
+name: workloadgen
 description: Creates one self-contained HOBL keyboard scenario from a reviewed Excel workbook. Use when a user asks to automate HOBL scenario creation from an .xlsx file.
 ---
 
-# HOBL Scenario Author
+# Workloadgen
 
 Create one new HOBL scenario from a user-provided Excel workbook. The workbook is authoritative: each `scenario` block states intent and each row contains exactly one action.
 
-This profile is already the `hobl-scenario-author` custom agent. Do not invoke
-`skill(hobl-scenario-author)` or attempt to load an identically named skill.
+This profile is already the `workloadgen` custom agent. Do not invoke
+`skill(workloadgen)` or attempt to load an identically named skill.
 
 ## Non-negotiable boundaries
 
