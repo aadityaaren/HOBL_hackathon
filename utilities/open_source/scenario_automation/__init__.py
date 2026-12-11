@@ -1,1 +1,1 @@
-"""Read-only helpers for Copilot-assisted HOBL scenario authoring."""
+"""Documentation and legacy templates for Copilot-assisted HOBL authoring."""
