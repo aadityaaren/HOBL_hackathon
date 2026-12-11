@@ -1,0 +1,26 @@
+sequence,scenario,actions,inter-action_delay_seconds,expected_result,enabled,notes
+1,Launch Microsoft Edge,Press the Windows key,1,,True,Open through Windows Search.
+2,,Type Microsoft Edge,1,,True,
+3,,Press Enter,5,Microsoft Edge opens.,True,
+4,Launch PowerPoint,Press the Windows key,1,,True,Open through Windows Search.
+5,,Type PowerPoint,1,,True,
+6,,Press Enter,5,PowerPoint opens.,True,
+7,Launch Excel,Press the Windows key,1,,True,Open through Windows Search.
+8,,Type Excel,1,,True,
+9,,Press Enter,5,Excel opens.,True,
+10,Launch Word,Press the Windows key,1,,True,Open through Windows Search.
+11,,Type Word,1,,True,
+12,,Press Enter,5,Word opens.,True,
+13,Launch Outlook,Press the Windows key,1,,True,Open through Windows Search.
+14,,Type Outlook,1,,True,
+15,,Press Enter,5,Outlook opens.,True,
+16,Launch Snipping Tool,Press the Windows key,1,,True,Open through Windows Search.
+17,,Type Snipping Tool,1,,True,
+18,,Press Enter,5,Snipping Tool opens.,True,
+19,Keep all applications open for 60 seconds,Wait 60 seconds,0,All six applications remain open for 60 seconds.,True,The wait duration is part of the action; its inter-action delay is zero.
+20,Close Snipping Tool,Press Alt+F4,2,Snipping Tool closes.,True,Close applications in reverse launch order.
+21,Close Outlook,Press Alt+F4,2,Outlook closes.,True,Close applications in reverse launch order.
+22,Close Word,Press Alt+F4,2,Word closes.,True,Close applications in reverse launch order.
+23,Close Excel,Press Alt+F4,2,Excel closes.,True,Close applications in reverse launch order.
+24,Close PowerPoint,Press Alt+F4,2,PowerPoint closes.,True,Close applications in reverse launch order.
+25,Close Microsoft Edge,Press Alt+F4,2,Microsoft Edge closes.,True,Close applications in reverse launch order.
