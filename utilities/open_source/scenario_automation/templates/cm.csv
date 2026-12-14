@@ -1,0 +1,161 @@
+sequence,scenario,actions,inter-action_delay_seconds,expected_result,enabled,notes
+1,Initial launch - PowerPoint,library scenarios\windows\_library\productivity\prod_powerpoint_open,0,PowerPoint sample.pptx is foreground; no other productivity apps have been launched by this CSV.,True,"Source: cm_run 1L8MWR0. Scope: productivity-only initial activity through all four R1 revisits; exclude Edge/Teams/shell activity and R2/R3. Prerequisites: Windows; English Office 2602-compatible KeyTips; configured New Outlook; prepared taskbar pins and capture scaling required by the existing libraries; source documents and Manarola2.png already provisioned in the DUT user's OneDrive\abl_docs. Prepare this outside the CSV: prod_setup is not a launch/switch/close library. Direct library references are limited to productivity open/switch/close components; their existing nested helpers and image matching are retained. The source's PDF publishing option must already leave Open file after publishing unchecked; BigFamilyBudgetReport.pdf must not already exist. Preserve [userprofile] as a DUT-resolved HOBL parameter in later paths. Literal-text delays are numeric seconds calculated at the repository default typing delay of 200 ms per character with a 2-second buffer. Each Tab and normalized newline counts once; trailing spaces are included. The two parameterized file paths budget 64 characters for the DUT user profile because its actual length is only known at runtime. Recalculate delays for a different typing delay or a DUT profile longer than 64 characters."
+2,Initial launch - Excel,library scenarios\windows\_library\productivity\prod_excel_open,0,Excel FamilyBudget.xlsx is foreground; PowerPoint remains open in background.,True,Source: cm_run 1L8MWJH. Do not close or minimize PowerPoint to switch apps.
+3,,Wait 3 seconds,0,Excel remains foreground; PowerPoint remains background.,True,Source: cm_run 1X6T99L. Wait duration belongs to this action.
+4,Initial Excel work - visit Monthly Expenses,Press Ctrl+G,1,Excel Go To dialog is foreground; PowerPoint remains background.,True,Keyboard replacement for the source Monthly Expenses sheet-tab click in prod_excel_run.
+5,,"Type literal text ""'Monthly Expenses'!A1""",7,Go To references the Monthly Expenses sheet.,True,Use the actual sheet name in FamilyBudget.xlsx.
+6,,Press Enter,3,Monthly Expenses worksheet is foreground in Excel; PowerPoint remains background.,True,Source: prod_excel_run visits Monthly Expenses before Test Data.
+7,Initial Excel work - enter Test Data,Press Ctrl+G,1,Excel Go To dialog is foreground.,True,Keyboard replacement for the Test Data sheet-tab click. Start at A1 explicitly so data entry does not depend on a saved selection.
+8,,"Type literal text ""'Test Data'!A1""",5,Go To references cell A1 on Test Data.,True,
+9,,Press Enter,2,Test Data A1 is active in foreground Excel.,True,
+10,,"Type literal text ""1	447
+2	360
+3	896
+4	210
+5	86
+6	683
+7	680
+8	374
+9	363
+10	692
+11	=AVERAGE(OFFSET(INDIRECT(ADDRESS(ROW(),COLUMN())),-10,0,10,1))
+12	195
+13	664
+14	349
+15	982
+16	13
+17	227
+18	543
+19	179
+20	842
+21	=AVERAGE(OFFSET(INDIRECT(ADDRESS(ROW(),COLUMN())),-10,0,10,1))
+""",53,Excel Test Data contains the source's 21 rows in A1:B21 including averages in B11 and B21; PowerPoint remains background.,True,"Source: prod_excel_run code_URXKA1.py and TestBookData.txt with short_typing=0. Embedded tabs mean Tab keystrokes and embedded newlines mean Enter keystrokes; preserve them within this single quoted CSV record. Keyboard entry replaces the Python data-entry loop. Delay follows the injected character count and effective [typing_delay] plus a 2-second buffer rather than the source loop's exact timing."
+11,Initial Excel work - insert scatter chart,Press Ctrl+G,1,Excel Go To dialog is foreground.,True,Select the complete entered data explicitly instead of depending on the source's relative selection.
+12,,"Type literal text ""'Test Data'!A1:B21""",6,Go To references the data range for the scatter chart.,True,
+13,,Press Enter,2,A1:B21 is selected in foreground Excel.,True,
+14,,Press Alt+Alt+N+D+Enter,3,A scatter chart is inserted and selected in Excel.,True,"Emit one Type action with typing_delay: [typing_delay]. Decode named key tokens using the HOBL key map rather than typing the angle-bracket text literally. Five encoded keystrokes at the 200 ms default plus a 2-second buffer rounded up. The consecutive ALT tokens press and release Alt before the n-d KeyTips; requires the source's English Excel Scatter KeyTip."
+15,,Press Escape,1,Chart editing is dismissed while the chart object remains selected.,True,Preserve chart selection for copying.
+16,,Press Ctrl+C,1,The scatter chart is on the clipboard; Excel is foreground and PowerPoint remains background.,True,Source: prod_excel_run ends with Ctrl+C. Keep the chart on the clipboard until the initial Word paste.
+17,Save initial Excel work before switching to Word,Press Ctrl+S,5,Initial worksheet data and chart are saved; Excel remains foreground and the copied chart stays on the clipboard.,True,Save to the existing FamilyBudget.xlsx before switching; do not copy any other content before the Word paste.
+18,Initial launch - Word,library scenarios\windows\_library\productivity\prod_word_open,0,Word test_long_doc.docx is foreground; Excel and PowerPoint remain open in background.,True,Source: cm_run 1L8MXVP. The open library must preserve the clipboard chart.
+19,,Wait 5 seconds,0,Word is ready in foreground; Excel and PowerPoint remain background.,True,Source: cm_run 1HEPN1V.
+20,Initial Word work - read document,Press Page Down,2,Word document advances; Excel and PowerPoint remain background.,True,"Source: prod_word_run short_typing=1. The sixteen Page Down actions replace its sixteen mouse-scroll operations. Keyboard paging is a deliberate navigation equivalent and not identical pixel scrolling."
+21,,Press Page Down,2,Word document advances.,True,
+22,,Press Page Down,2,Word document advances.,True,
+23,,Press Page Down,2,Word document advances.,True,
+24,,Press Page Down,2,Word document advances.,True,
+25,,Press Page Down,2,Word document advances.,True,
+26,,Press Page Down,2,Word document advances.,True,
+27,,Press Page Down,2,Word document advances.,True,
+28,,Press Page Down,2,Word document advances.,True,
+29,,Press Page Down,2,Word document advances.,True,
+30,,Press Page Down,2,Word document advances.,True,
+31,,Press Page Down,2,Word document advances.,True,
+32,,Press Page Down,2,Word document advances.,True,
+33,,Press Page Down,2,Word document advances.,True,
+34,,Press Page Down,2,Word document advances.,True,
+35,,Press Page Down,2,Word remains foreground after document navigation.,True,
+36,Initial Word work - edit document,Press Ctrl+End,1,Insertion point is at the end of the Word document.,True,Source: prod_word_run.
+37,,"Type literal text ""Error""",3,Temporary text Error is inserted in Word.,True,Split the source's combined Error/Ctrl+Z Type action into one operation per CSV record.
+38,,Press Ctrl+Z,2,Temporary Error text is undone; clipboard still contains the Excel chart.,True,
+39,,"Type literal text ""albert Einstein was a German-born physicist who developed the theory of relativity. """,19,The first source passage is appended in Word.,True,Preserve the lowercase initial letter and trailing space from the source. Delay includes a 2-second buffer after typing.
+40,,"Type literal text ""He is considered the most influential physicist of the 20th century. """,16,The second source passage is appended in Word.,True,Preserve source text and trailing space.
+41,Initial Word work - navigate back through document,Press Page Up,1,Word moves upward; Excel and PowerPoint remain background.,True,The six Page Up actions replace six source upward mouse-scroll actions with keyboard paging; navigation distance is not pixel-identical.
+42,,Press Page Up,1,Word moves upward.,True,
+43,,Press Page Up,1,Word moves upward.,True,
+44,,Press Page Up,1,Word moves upward.,True,
+45,,Press Page Up,1,Word moves upward.,True,
+46,,Press Page Up,1,Word remains foreground after upward navigation.,True,
+47,Initial Word work - paste chart and save,Press Ctrl+End,1,Insertion point returns to the end of Word.,True,Source: prod_word_run.
+48,,Press Ctrl+V,3,The copied Excel scatter chart is pasted into Word.,True,This chart paste is retained. Only the unrelated initial Outlook screenshot paste is omitted.
+49,,Press Enter,2,A paragraph follows the pasted chart.,True,
+50,,Press Ctrl+S,3,Initial Word edits and chart are saved; Word is foreground with Excel and PowerPoint in background.,True,Source: prod_word_run.
+51,Initial launch - New Outlook,library scenarios\windows\_library\productivity\prod_outlook_new_open,0,New Outlook is foreground; Word/Excel/PowerPoint remain open in background.,True,Source: outlook_new_compose_email. Use New Outlook rather than Outlook Classic. Browser and Snipping Tool dependencies are intentionally excluded.
+52,Initial Outlook work - compose text-only message,Press Ctrl+N,3,A new inline message is open with recipient entry focused.,True,Keyboard replacement for outlook_new_open_compose Home/New Email image clicks. Requires the source's New Outlook standard shortcut layout and Mail view.
+53,,"Type literal text ""bogus@outlook.com""",6,Recipient text is entered in New Outlook.,True,Source recipient; do not send either draft in this CSV.
+54,,Press Tab+Tab,3,Recipient is committed and the subject field is focused.,True,Emit one Type action with typing_delay: [typing_delay]. Two encoded Tab keystrokes at the 200 ms default plus a 2-second buffer rounded up; assumes the standard New Outlook compose layout.
+55,,"Type literal text ""Super Bowl XLVIII - search results""",9,The initial message subject is entered.,True,Source subject retained.
+56,,Press Tab,1,Initial message body is focused.,True,Explicit body focus replaces reliance on a newline embedded in the source subject.
+57,,"Type literal text ""Hi,
+
+I'm sharing a summary of the Google search results for Super Bowl XLVIII for reference.
+
+Please let me know if there is a particular result you would like to explore. I can run a more focused search if you need additional details about the game.
+
+Thanks for taking a look.
+""",58,A text-only initial email draft is composed; Word/Excel/PowerPoint remain background.,True,"User-requested deviation: omit screenshot paste and make the initial email text-only. Wording no longer claims an image is attached or shown below. No browser/Snipping Tool step or external clipboard screenshot is required."
+58,Initial Outlook work - discard initial draft,Press Escape,2,New Outlook displays its inline-draft discard confirmation.,True,Source: outlook_new_discard_email. Requires the standard source compose/discard dialog behavior.
+59,,Press Enter,5,Initial draft is discarded and New Outlook Mail view is foreground; Word/Excel/PowerPoint remain background.,True,Confirm Discard; no message is sent. The source's redundant image-click confirmation is replaced with keyboard confirmation.
+60,Dwell before first productivity revisit,Wait 30 seconds,0,New Outlook stays foreground; Word/Excel/PowerPoint remain open and idle in background.,True,Source: cm_run Dwell 1. Non-productivity work between initial Word and this dwell is omitted rather than simulated.
+61,R1 Word - return to document,library scenarios\windows\_library\productivity\prod_word_switchto,0,The existing Word document is foreground; New Outlook/Excel/PowerPoint remain background.,True,Source: cm_run 1T4XNTW. Revisit the existing document; do not relaunch Word.
+62,R1 Word - append source passages,Press Ctrl+End,1,Word insertion point is at document end.,True,Source: word_add_paragraph_and_save with short_typing=0.
+63,,"Type literal text ""albert Einstein was a German-born physicist who developed the theory of relativity. """,19,The first R1 passage is appended in Word.,True,Source text and trailing space retained.
+64,,"Type literal text ""He is considered the most influential physicist of the 20th century. """,16,The second R1 passage is appended; Word remains foreground.,True,Save the completed R1 edits in the following action before switching away.
+65,R1 Word - save before switching to Excel,Press Ctrl+S,5,Word's R1 text and earlier chart are saved to the existing test_long_doc.docx; Word remains foreground.,True,User-requested save before leaving Word prevents a save-changes prompt during the final sequential closure.
+66,R1 Excel - return to workbook,library scenarios\windows\_library\productivity\prod_excel_switchto,0,Existing Excel FamilyBudget.xlsx is foreground; Word with R1 edits/New Outlook/PowerPoint remain background.,True,Source: cm_run 1T4XP31.
+67,R1 Excel - select report sheet,Press Escape,1,Any lingering chart-copy/edit mode is dismissed in Excel.,True,Keyboard focus normalization before selecting the source report sheet.
+68,,Press Ctrl+G,1,Excel Go To dialog is foreground.,True,Keyboard replacement for the source Monthly Budget Report sheet-tab image click.
+69,,"Type literal text ""'Monthly Budget Report'!A1""",8,Go To references the report sheet.,True,Use the actual sheet name from FamilyBudget.xlsx.
+70,,Press Enter,2,Monthly Budget Report is active in foreground Excel.,True,
+71,R1 Excel - export report to PDF,Press Alt+Alt+F+E+A,3,Publish as PDF or XPS dialog is foreground over Excel.,True,Emit one Type action with typing_delay: [typing_delay]. Five encoded keystrokes at the 200 ms default plus a 2-second buffer rounded up. Release Alt with the second ALT token before f-e-a. Requires Open file after publishing already unchecked; retain the following explicit dialog-readiness wait.
+72,,Wait 6 seconds,0,PDF publishing dialog is ready.,True,Source export dialog wait retained.
+73,,Press Alt+N,1,PDF filename field is focused.,True,Use the standard Windows Publish dialog File name access key rather than relying on its initial focus.
+74,,"Type literal text ""[userprofile]\OneDrive\abl_docs\BigFamilyBudgetReport.pdf""",24,PDF output path is entered.,True,"Source filename retained; use the prepared user-owned document directory rather than the source's hardcoded C:\abl_docs alias. [userprofile] must resolve on the DUT. File must not already exist so no overwrite dialog interrupts the flow."
+75,,Press Enter,5,The report is published as PDF and foreground returns to Excel.,True,No automatic PDF viewer should open; other productivity apps remain background.
+76,,Wait 5 seconds,0,Excel remains foreground after export.,True,Source: excel_export_to_pdf final wait.
+77,R1 Excel - save before switching to PowerPoint,Press Ctrl+S,5,FamilyBudget.xlsx is saved and Excel remains foreground.,True,Save the workbook separately from PDF export before leaving Excel; no save operation is needed in the closing section.
+78,R1 PowerPoint - return to presentation,library scenarios\windows\_library\productivity\prod_powerpoint_switchto,0,Existing sample.pptx is foreground; Excel/Word/New Outlook remain background.,True,Source: powerpoint_apply_animation. Do not include the animation or save libraries.
+79,R1 PowerPoint - select title shape,Press Escape,1,PowerPoint is outside text-edit and gallery modes.,True,Keyboard replacement for the source slide-title image click begins here.
+80,,Press Alt+Alt+W+L,3,PowerPoint Normal view is active.,True,Emit one Type action with typing_delay: [typing_delay]. Four encoded keystrokes at the 200 ms default plus a 2-second buffer rounded up. Release Alt with the second ALT token before the English PowerPoint w-l Normal-view KeyTips.
+81,,Press Ctrl+Home,1,The first slide is selected in Normal view.,True,Prepared deck must open in the standard Normal-view thumbnail/slide navigation state; not Slide Show or an editing dialog.
+82,,Press Tab,2,The first slide title shape is selected on the slide canvas.,True,Keyboard substitute for clicking the source title How To Use PowerPoint. Requires standard Normal-view focus with no active text caret; validate this focus transition on the target Office build.
+83,R1 PowerPoint - apply Fly In animation,Press Alt+Alt+A+S,3,The animation gallery is expanded for the selected title shape.,True,Emit one Type action with typing_delay: [typing_delay]. Four encoded keystrokes at the 200 ms default plus a 2-second buffer rounded up. Release Alt with the second ALT token before a-s; source targets PowerPoint 2602.
+84,,Press Home+Down+Right+Right+Enter,3,Fly In is applied to the selected title shape and preview completes.,True,Emit one Type action with typing_delay: [typing_delay]. Five encoded navigation keystrokes at the 200 ms default plus a 2-second buffer rounded up. Gallery ordering must match the source PowerPoint 2602 layout. Retain the source's default Fly In direction; no separate Effect Options operation is executed.
+85,R1 PowerPoint - save presentation,Press Ctrl+S,5,Animation changes are saved in sample.pptx; PowerPoint remains foreground.,True,Keyboard replacement for prod_save_document.
+86,R1 New Outlook - return to Mail,library scenarios\windows\_library\productivity\prod_outlook_new_switchto,0,New Outlook is foreground; saved PowerPoint/Excel/Word remain background.,True,Source: cm_run 1YK9T28. PowerPoint was saved immediately before this switch.
+87,R1 New Outlook - compose Manarola draft,Press Ctrl+N,3,A new inline message is open with recipient entry focused.,True,Keyboard replacement for prod_outlook_new_manarola New mail image click.
+88,,"Type literal text ""bogus@outlook.com""",6,The R1 message recipient is entered.,True,Source recipient; do not send.
+89,,Press Tab+Tab,3,Recipient is committed and the R1 subject field is focused.,True,Emit one Type action with typing_delay: [typing_delay]. Two encoded Tab keystrokes at the 200 ms default plus a 2-second buffer rounded up; match the standard source compose layout.
+90,,"Type literal text ""Manarola trip!""",5,The R1 message subject is entered.,True,Source subject.
+91,,Press Tab,1,R1 message body is focused.,True,
+92,,"Type literal text ""We are thrilled to have you join us on this unforgettable journey to Manarola, the jewel of Cinque Terre!
+
+""",24,The Manarola introduction is entered.,True,Source full body is retained across the following text and formatting records.
+93,,Press Ctrl+B,1,Bold is enabled for the section heading.,True,Source formatting.
+94,,"Type literal text ""What to Expect:
+""",6,The section heading is entered in bold.,True,
+95,,Press Ctrl+.,1,A bulleted list is enabled.,True,Source New Outlook Ctrl+period bullet-list shortcut.
+96,,"Type literal text ""Stunning Views:  """,6,First list-item label is entered in bold.,True,Preserve two spaces after the colon.
+97,,Press Ctrl+B,1,Bold is disabled for list-item detail.,True,
+98,,"Type literal text ""Get ready for the pastel-hued houses clinging to cliffs, overlooking the azure Mediterranean Sea.
+""",22,First Manarola list item is entered.,True,
+99,,Press Ctrl+B,1,Bold is enabled for the next label.,True,
+100,,"Type literal text ""Sunset Magic:  """,5,Second list-item label is entered in bold.,True,
+101,,Press Ctrl+B,1,Bold is disabled for list-item detail.,True,
+102,,"Type literal text ""Do not miss the Nessun Dorma - the perfect spot to sip wine while watching the sun dip behind the vineyards.
+""",24,Second Manarola list item is entered.,True,
+103,,Press Ctrl+B,1,Bold is enabled for the next label.,True,
+104,,"Type literal text ""Explore:  """,4,Third list-item label is entered in bold.,True,
+105,,Press Ctrl+B,1,Bold is disabled for list-item detail.,True,
+106,,"Type literal text ""Wander the charming streets, swim in crystal-clear waters, and hike the scenic trails.
+""",20,Third Manarola list item is entered.,True,
+107,,Press Ctrl+B,1,Bold is enabled for the final label.,True,
+108,,"Type literal text ""Local Flavors:  """,6,Fourth list-item label is entered in bold.,True,
+109,,Press Ctrl+B,1,Bold is disabled for list-item detail.,True,
+110,,"Type literal text ""Indulge in fresh seafood, pest, and gelato.
+
+Feel free to reach out if you have any questions.  Buon viaggio!
+""",24,Full R1 Manarola message body is entered.,True,"Preserve the source word pest rather than silently correcting its content. Split records allow one operation per row; each literal-text delay follows its character count and [typing_delay] plus a 2-second buffer."
+111,R1 New Outlook - insert Manarola image,Press Alt+Alt+N+P+C,3,The local picture Open file dialog is foreground over New Outlook.,True,"Emit one Type action with typing_delay: [typing_delay]. Five encoded keystrokes at the 200 ms default plus a 2-second buffer rounded up. Source prod_outlook_new_manarola action UPVYCM encodes this as \ue00a\ue00anpc. The two ALT tokens press and release Alt before lowercase npc; do not hold Alt while typing the letters or split this into separate Type actions. Choose the local picture for inline insertion."
+112,,Press Alt+N,1,The file dialog's File name field is focused.,True,Use the standard Windows file dialog File name access key only after the picture dialog opens; release Alt before typing. This is not the Outlook Insert shortcut.
+113,,"Type literal text ""[userprofile]\OneDrive\abl_docs\Manarola2.png""",22,The prepared Manarola picture path is entered in the file dialog's File name field rather than the mail body.,True,Use the source image from the existing prepared document set; resolve the DUT profile instead of hardcoding a drive.
+114,,Press Enter,7,Manarola2.png is inserted inline in the open R1 draft; the file dialog closes and New Outlook stays foreground with Word/Excel/PowerPoint in background.,True,"All four productivity R1 revisits are complete; proceed to the requested save-and-close sequence. Exclude R1 File Explorer/browser and all R2/R3 work. Timing markers/performance instrumentation are not reproduced. The Alt tap follows the existing New Outlook library; keyboard-only substitutions and prepared-state requirements still require DUT validation before claiming runtime success."
+115,R1 New Outlook - save completed draft,Press Ctrl+S,5,The Manarola message is saved as an unsent draft in foreground New Outlook; all Office edits are already saved.,True,Complete draft saving as part of R1 before entering the close-only section; never send or discard the message.
+116,Close applications in revisit order - switch to Word,library scenarios\windows\_library\productivity\prod_word_switchto,0,The existing saved Word document is foreground; Excel/PowerPoint/New Outlook remain open.,True,"Use the same Word-Excel-PowerPoint-New Outlook order as the first revisit. Do not minimize any applications or assume the next foreground window after a close. All saves remain before this closing section; use the existing switch libraries without relaunching apps."
+117,Close applications in revisit order - Word,library scenarios\windows\_library\productivity\prod_word_close,5,The already-saved Word document closes; Excel/PowerPoint/New Outlook remain open.,True,Use the Word close-button library after the preceding switch. No additional save operation is needed. Retain the 5-second post-library wait.
+118,Close applications in revisit order - switch to Excel,library scenarios\windows\_library\productivity\prod_excel_switchto,0,The existing saved Excel workbook is foreground; PowerPoint/New Outlook remain open.,True,Switch to the existing workbook before closing; do not minimize or relaunch it.
+119,Close applications in revisit order - Excel,library scenarios\windows\_library\productivity\prod_excel_close,5,The already-saved Excel workbook closes; PowerPoint/New Outlook remain open.,True,Use the Excel close-button library after the preceding switch. Workbook changes were saved during the revisit. Retain the 5-second post-library wait.
+120,Close applications in revisit order - switch to PowerPoint,library scenarios\windows\_library\productivity\prod_powerpoint_switchto,0,The existing saved PowerPoint presentation is foreground; New Outlook remains open.,True,Switch to the existing presentation before closing; do not minimize or relaunch it.
+121,Close applications in revisit order - PowerPoint,library scenarios\windows\_library\productivity\prod_powerpoint_close,5,The already-saved PowerPoint presentation closes; New Outlook remains open.,True,Use the PowerPoint close-button library after the preceding switch. Animation changes were saved during the revisit. Retain the 5-second post-library wait.
+122,Close applications in revisit order - switch to New Outlook,library scenarios\windows\_library\productivity\prod_outlook_new_switchto,0,The existing New Outlook window containing the saved unsent draft is foreground.,True,Switch to the existing New Outlook window before closing; do not minimize or relaunch it. The existing switch library clicks its taskbar icon and requires DUT validation if Outlook is already foreground.
+123,Close applications in revisit order - New Outlook,library scenarios\windows\_library\productivity\prod_outlook_new_close,5,The New Outlook window closes; all four workload application windows are closed.,True,Use the New Outlook close-button library after the preceding switch. Retain the 5-second post-library wait. Word edits and the unsent Outlook draft are retained. Background processes or synchronization may continue after windows close; no process-kill operation is requested.

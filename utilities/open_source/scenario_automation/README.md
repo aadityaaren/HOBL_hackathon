@@ -1,6 +1,6 @@
 # HOBL Workload Generation
 
-The `workloadgen` custom agent creates one platform-specific HOBL keyboard workload by reading a CSV directly, with optional explicit references to existing libraries. Its instructions, including input checks and output review, live in `.github\agents\workloadgen.agent.md`.
+The `workloadgen` custom agent creates one platform-specific HOBL keyboard workload by reading a CSV directly, with optional explicit references to existing libraries and mandatory performance setup/teardown on Windows. Its instructions, including input checks and output review, live in `.github\agents\workloadgen.agent.md`.
 
 No reader, generator, test, or validator script is used. Once the inputs are complete and unambiguous, the agent interprets the CSV, authors the scenario files directly, and reviews and repairs them against the input without requesting interpretation confirmation or approval.
 
@@ -65,6 +65,10 @@ For a positive `inter-action_delay_seconds` on a library record, the agent adds 
 
 ## Generated workload and checks
 
+Every Windows workload has exactly four top-level JSON blocks: `Information`, `Setup`, `Run Test`, and `Teardown`. `Setup` contains only an Include of `scenarios\windows\_library\enterprise_collab\perf_setup`, with `[perftrack_manifest]` explicitly set to `ConsumerMutitasker` (the library's exact spelling). `Teardown` contains only an Include of `scenarios\windows\_library\enterprise_collab\perf_teardown`. The agent adds no other actions to either phase and leaves the libraries unchanged, including their internal dependencies.
+
+These two includes require no CSV rows. The agent initializes both libraries' existing hooks, runs Setup before the base setup starts measurement, and runs Teardown after the base teardown stops measurement. Their counts and dependencies are reported separately from CSV-derived `Run Test` actions. macOS generation remains unchanged: `Information` and `Run Test` only, with neither Windows performance library.
+
 When input checks pass, the agent creates exactly one new scenario folder containing:
 
 ```text
@@ -74,7 +78,7 @@ __init__.py
 default_params.py
 ```
 
-It generates `Information` followed by `Run Test`, with one flat `Type`, `Delay`, or `Include` action per enabled CSV record, plus a separate delay for each positive-delay library call. It checks key encodings against `ScenarioMaker\key_map.py`, metadata, Python wiring, JSON structure, unique IDs, row-to-action fidelity, timing, library parameters, initialization hooks, dependency paths, and counts. It reports direct and transitive library dependencies separately from reference-only files; it never silently replaces keyboard records with libraries or introduces unrelated dependencies.
+Within `Run Test`, it generates one flat `Type`, `Delay`, or `Include` action per enabled CSV record, plus a separate delay for each positive-delay library call. It checks key encodings against `ScenarioMaker\key_map.py`, metadata, Python wiring, platform-specific JSON structure, the fixed Windows lifecycle includes and manifest selection, unique IDs, row-to-action fidelity, timing, library parameters, initialization hooks, dependency paths, and counts. It reports direct and transitive library dependencies separately from reference-only files; it never silently replaces keyboard records with libraries or introduces unrelated dependencies.
 
 The agent re-reads the CSV and generated files itself. If any check fails, it rewrites the affected files created during the task and repeats the complete review until all checks pass, without seeking approval. It never overwrites a pre-existing scenario or changes the source CSV. Questions are limited to missing inputs, invalid or unsupported data, and unresolved ambiguities that prevent correct generation.
 
