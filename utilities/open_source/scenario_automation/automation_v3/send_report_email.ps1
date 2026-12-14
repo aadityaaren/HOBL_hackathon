@@ -18,7 +18,7 @@ try {
         Write-Host "Registered '$TaskName' for interactive user $user." -ForegroundColor Green;Exit 0
     }
     $reportRoot=Join-Path (Join-Path $context.RuntimeRoot 'coordinator') 'reports'
-    $v2Lib=Join-Path $context.RepoRoot 'automation_v2\lib'
+    $v2Lib=Join-Path $context.RepoRoot 'utilities\open_source\scenario_automation\automation_v2\lib'
     . (Join-Path $v2Lib 'report.ps1');. (Join-Path $v2Lib 'email.ps1')
     $logger={param($s)if("$s"-match ' ERROR - '){Write-Host $s -ForegroundColor Red}elseif("$s"-match ' WARN - '){Write-Host $s -ForegroundColor Yellow}else{Write-Host $s}}
     $drainLock=Enter-HoblV3Lock -Path (Join-Path (Join-Path $context.RuntimeRoot 'coordinator') 'email-drain.lock') -JobId 'email-drain' -RunId ([guid]::NewGuid().ToString('N'))

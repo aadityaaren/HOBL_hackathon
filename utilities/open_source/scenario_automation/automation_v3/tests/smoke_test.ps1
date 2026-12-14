@@ -1,12 +1,12 @@
 # Non-destructive Automation V3 smoke tests. No HOBLweb plan or email is created.
 $ErrorActionPreference='Stop'
 $v3Root=Split-Path -Parent $PSScriptRoot
-$repoRoot=Split-Path -Parent $v3Root
 . (Join-Path $v3Root 'lib\common.ps1')
+$repoRoot=Get-HoblAutomationRepositoryRoot
 $tempRoot=Join-Path $env:TEMP ('hobl-v3-smoke-'+[guid]::NewGuid().ToString('N'))
 $tempConfig=Join-Path $v3Root ('.smoke-'+[guid]::NewGuid().ToString('N')+'.json')
 try {
-    $source=Get-Content -LiteralPath (Join-Path $v3Root 'automation.config.json') -Raw -Encoding UTF8|ConvertFrom-Json
+    $source=Get-Content -LiteralPath (Get-HoblAutomationDefaultConfig -Version automation_v3 -FileName 'automation.config.json') -Raw -Encoding UTF8|ConvertFrom-Json
     $source.runtimeRoot=$tempRoot
     $source.email.enabled=$false
     $jobs=@($source.jobs|Select-Object -First 1)
@@ -45,7 +45,7 @@ try {
     $today=(Get-Date).Date
     $state=[pscustomobject]@{schemaVersion=1;jobId=[string]$source.jobs[0].id;jobName=[string]$source.jobs[0].name;runId='smoke-run';status='Completed';createdAt=$today.ToString('o');updatedAt=(Get-Date).ToString('o');logicalRunDate=$today.ToString('yyyy-MM-dd');pid=0;profile=[string]$source.jobs[0].profile;testplan=[string]$source.jobs[0].testplan;planName='smoke-plan';headPlanId=999999;lastPlanId=999999;runsExpected=1;currentScenario='smoke';completed=$true;dryRun=$false;error='';exitCode=0;logPath=''}
     Write-HoblV3State -Paths $paths -State $state
-    $v2Lib=Join-Path $repoRoot 'automation_v2\lib'
+    $v2Lib=Join-Path $repoRoot 'utilities\open_source\scenario_automation\automation_v2\lib'
     . (Join-Path $v2Lib 'report.ps1')
     Add-HoblReportEntry -ReportDir $paths.Report -Date $today -Frequency Daily -Entry @{type='plan';recordedAt=(Get-Date).ToString('o');profile=$state.profile;job=$state.jobName;jobId=$state.jobId;runId=$state.runId;planId=999999;planName='smoke-plan';studyType='Power';runsPerDay=1}|Out-Null
     Add-HoblReportEntry -ReportDir $paths.Report -Date $today -Frequency Daily -Entry @{type='scenario';recordedAt=(Get-Date).ToString('o');profile=$state.profile;job=$state.jobName;jobId=$state.jobId;runId=$state.runId;planId=999999;scenarioId=1;cycle=1;cycleTotal=1;scenario='smoke';status='PASS';startTime=$today.ToString('o');isPrep=$false;source='smoke'}|Out-Null

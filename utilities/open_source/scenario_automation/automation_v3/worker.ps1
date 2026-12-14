@@ -39,7 +39,7 @@ try {
     $reportEnabled = if ($cfg.report -and $null -ne $cfg.report.enabled) { [bool]$cfg.report.enabled } else { $true }
     $reportFrequency = if ($cfg.report.frequency) { [string]$cfg.report.frequency } else { 'Daily' }
 
-    $v2Lib = Join-Path $context.RepoRoot 'automation_v2\lib'
+    $v2Lib = Join-Path $context.RepoRoot 'utilities\open_source\scenario_automation\automation_v2\lib'
     . (Join-Path $v2Lib 'submit.ps1')
     . (Join-Path $v2Lib 'monitor.ps1')
     . (Join-Path $v2Lib 'testplan.ps1')

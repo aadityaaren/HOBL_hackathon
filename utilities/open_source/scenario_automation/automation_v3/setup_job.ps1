@@ -62,7 +62,7 @@ try {
     elseif($Testplan -notmatch '[\\/]' -and $Testplan -like '*.ps1'){$Testplan="testplans/$Testplan"}
     $absoluteTestplan=if([IO.Path]::IsPathRooted($Testplan)){$Testplan}else{Join-Path $context.RepoRoot $Testplan}
     if(-not(Test-Path -LiteralPath $absoluteTestplan -PathType Leaf)){throw "Testplan not found: $absoluteTestplan"}
-    . (Join-Path $context.RepoRoot 'automation_v2\lib\testplan.ps1')
+    . (Join-Path $context.RepoRoot 'utilities\open_source\scenario_automation\automation_v2\lib\testplan.ps1')
     $parsed=ConvertFrom-HoblTestplan -Path $absoluteTestplan
     if(@($parsed.Rows).Count -eq 0){throw "No scenarios were parsed from $absoluteTestplan"}
     $profileInfo=Assert-HoblV3ScenariosAvailable -HoblDut $HoblDut -Rows @($parsed.Rows)

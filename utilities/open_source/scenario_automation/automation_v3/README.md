@@ -1,5 +1,13 @@
 # HOBL Automation V3
 
+Implementation lives under `utilities\open_source\scenario_automation\automation_v3`.
+The root-level compatibility scripts were removed after an administrator
+dependency audit. The default `automation.config.json` now lives beside this
+implementation; supply `-ConfigPath` to select another config. Relative runtime data paths are based on
+the config directory; relative testplans are based on the discovered repository
+root. V2 library imports use their canonical utilities location. No tasks or
+active jobs are changed by the move.
+
 Automation V3 runs each DUT/job independently. It is installed alongside V2 and does not modify or stop V2 tasks or active HOBLweb plans.
 
 ## Architecture
@@ -31,7 +39,7 @@ Automation V3 runs each DUT/job independently. It is installed alongside V2 and 
 
 The supplied `pantherlake07-mincp`, `purwa-dc-mincp`, and `heracles-mincp` entries are disabled examples. They are not registered, started, or expected in combined reporting unless explicitly enabled.
 
-An optional WPF front end is available in `automation_v3/ui`. It configures these same V3 jobs and independent tasks, with HOBL, MinCP, and ETL trace scenario sets available for every approved DUT; use its `-Preview` mode to inspect the interface without making changes.
+An optional WPF front end is available in `utilities/open_source/scenario_automation/automation_v3/ui`. It configures these same V3 jobs and independent tasks, with HOBL, MinCP, and ETL trace scenario sets available for every approved DUT; use its `-Preview` mode to inspect the interface without making changes.
 
 ## Runtime layout
 
@@ -70,15 +78,15 @@ Extraction accepts both legacy run-root CSVs and this branch's `power_light`
 and `perf_utc` output subfolders, preserving its existing metrics processing.
 
 1. Configure and register V3 with the same guided flow as V2 from Administrator PowerShell:
-   `powershell -ExecutionPolicy Bypass -File .\automation_v3\register_schedule.ps1`
+   `powershell -ExecutionPolicy Bypass -File .\utilities\open_source\scenario_automation\automation_v3\register_schedule.ps1`
 
    Or use the V3 WPF interface:
-   `powershell -ExecutionPolicy Bypass -File .\automation_v3\ui\register_schedule_wpf.ps1`
+   `powershell -ExecutionPolicy Bypass -File .\utilities\open_source\scenario_automation\automation_v3\ui\register_schedule_wpf.ps1`
 
    This asks for cadence first, then whether to replace the enabled DUT set. Choosing `Y` asks for the number of DUTs and each profile, testplan, and run count. Each DUT receives its own independent task. Choosing `N` keeps the enabled DUT set and only updates their schedules. Use `-WhatIf` for a no-write preview.
 
    To add or update only one DUT instead, run:
-   `powershell -ExecutionPolicy Bypass -File .\automation_v3\setup_job.ps1`
+   `powershell -ExecutionPolicy Bypass -File .\utilities\open_source\scenario_automation\automation_v3\setup_job.ps1`
 
    It prompts for the HOBLweb profile/DUT name, testplan, runs, schedule, stable job ID, whether existing jobs stay enabled, and whether to start now. The DUT must match a `C:\profiles\<name>.ini` profile. Matching is case-insensitive and the canonical filename casing is saved, but spaces, hyphens, and other punctuation must match exactly. V3 reads that profile's `global:hobl_path` and confirms every testplan scenario exists in that runtime before saving or submitting. When old jobs are disabled, their future task triggers are disabled without stopping any running worker or HOBLweb plan. The configuration is backed up before every change and restored if task registration fails.
 
@@ -89,19 +97,19 @@ and `perf_utc` output subfolders, preserving its existing metrics processing.
    A stable job ID is intentionally reusable. If the entered ID already exists, answer `Y` to update its DUT, testplan, run count, schedule, and scheduled task. For non-interactive use, pass `-UpdateExisting`.
 
 2. Validate configuration:
-   `powershell -ExecutionPolicy Bypass -File .\automation_v3\validate_config.ps1`
+   `powershell -ExecutionPolicy Bypass -File .\utilities\open_source\scenario_automation\automation_v3\validate_config.ps1`
 3. Parse one job without submission:
-   `powershell -ExecutionPolicy Bypass -File .\automation_v3\worker.ps1 -JobId pantherlake07-mincp -DryRun`
+   `powershell -ExecutionPolicy Bypass -File .\utilities\open_source\scenario_automation\automation_v3\worker.ps1 -JobId pantherlake07-mincp -DryRun`
 4. Preview task registration without changing Task Scheduler:
-   `powershell -ExecutionPolicy Bypass -File .\automation_v3\register_tasks.ps1 -JobId pantherlake07-mincp -WhatIf`
+   `powershell -ExecutionPolicy Bypass -File .\utilities\open_source\scenario_automation\automation_v3\register_tasks.ps1 -JobId pantherlake07-mincp -WhatIf`
 5. In Administrator PowerShell, register job and coordinator tasks:
-   `powershell -ExecutionPolicy Bypass -File .\automation_v3\register_tasks.ps1 -All`
+   `powershell -ExecutionPolicy Bypass -File .\utilities\open_source\scenario_automation\automation_v3\register_tasks.ps1 -All`
 6. As the logged-in Outlook user, register the V3 email helper:
-   `powershell -ExecutionPolicy Bypass -File .\automation_v3\send_report_email.ps1 -Register`
+   `powershell -ExecutionPolicy Bypass -File .\utilities\open_source\scenario_automation\automation_v3\send_report_email.ps1 -Register`
 7. Start one selected job:
-   `powershell -ExecutionPolicy Bypass -File .\automation_v3\manage_task.ps1 -Action Start -JobId pantherlake07-mincp`
+   `powershell -ExecutionPolicy Bypass -File .\utilities\open_source\scenario_automation\automation_v3\manage_task.ps1 -Action Start -JobId pantherlake07-mincp`
 8. Check all jobs:
-   `powershell -ExecutionPolicy Bypass -File .\automation_v3\status.ps1`
+   `powershell -ExecutionPolicy Bypass -File .\utilities\open_source\scenario_automation\automation_v3\status.ps1`
 
 Keep the V2 scheduled task enabled until V3 dry-run and controlled concurrency tests pass. Do not schedule V2 and V3 to submit the same profile at the same time; profile overlap protection will skip duplicates, but parallel operation should use separate validation profiles or times.
 

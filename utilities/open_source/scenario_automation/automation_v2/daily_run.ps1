@@ -38,7 +38,8 @@ param(
 $ErrorActionPreference = "Stop"
 
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
-if (-not $configPath) { $configPath = Join-Path $PSScriptRoot "schedule.config.json" }
+. (Join-Path (Split-Path -Parent $PSScriptRoot) 'paths.ps1')
+if (-not $configPath) { $configPath = Get-HoblAutomationDefaultConfig -Version automation_v2 -FileName 'schedule.config.json' }
 
 # --- Load config -------------------------------------------------------------
 if (-not (Test-Path $configPath)) {
@@ -299,11 +300,11 @@ try {
         ">>> Job '$($job.name)' profile=$($job.profile) testplan=$($job.testplan) runsPerDay=$($job.runsPerDay)" | log
 
         # Resolve testplan path: relative paths are taken relative to the repo
-        # root (the parent of automation_v2\), so a job can write
+        # root (independent of script/config location), so a job can write
         # "testplans/power_workloads.ps1" and we find it.
         $testplanPath = $job.testplan
         if (-not [System.IO.Path]::IsPathRooted($testplanPath)) {
-            $repoRoot = Split-Path -Parent $PSScriptRoot
+            $repoRoot = Get-HoblAutomationRepositoryRoot
             $testplanPath = Join-Path $repoRoot $testplanPath
         }
         if (-not (Test-Path $testplanPath)) {

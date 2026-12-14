@@ -40,7 +40,8 @@ param(
 $ErrorActionPreference = "Stop"
 
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
-if (-not $ConfigPath) { $ConfigPath = Join-Path $PSScriptRoot "schedule.config.json" }
+. (Join-Path (Split-Path -Parent $PSScriptRoot) 'paths.ps1')
+if (-not $ConfigPath) { $ConfigPath = Get-HoblAutomationDefaultConfig -Version automation_v2 -FileName 'schedule.config.json' }
 
 if (-not (Test-Path $ConfigPath)) {
     Write-Host " ERROR - Config not found: $ConfigPath" -ForegroundColor Red

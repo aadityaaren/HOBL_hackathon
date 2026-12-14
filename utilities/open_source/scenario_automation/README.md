@@ -1,5 +1,48 @@
 # HOBL Workload Generation
 
+## Automation layout
+
+This folder is the implementation home for workload automation:
+
+- [Automation V2](automation_v2/README.md): shared-cadence runner, scheduling,
+  parsing, reports, email, tests, and design document.
+- [Automation V3](automation_v3/README.md): independent workers, scheduling,
+  management, reporting, tests, and [WPF UI](automation_v3/ui/README.md).
+- CSV inputs and workload authoring/execution guidance live alongside them here.
+
+Copilot agents remain in `.github\agents` for discovery. HOBL workloads and
+testplans remain in the repository's `scenarios` and `testplans` locations.
+Configs, V2 jobs/reports, scripts, and UI assets live under this utilities tree.
+The former repository-root automation folders were removed after an approved
+administrator audit found no tasks, running processes, or inspected desktop/
+Start Menu shortcuts referencing them. Use only the utilities entry points.
+External runtime results and recordings remain in their original result folders.
+
+Before updating another installation that still uses the former root-level
+scripts, audit its scheduled tasks, running workers, shortcuts, and config
+paths. Migrate those references and retain local data before removing old paths;
+the audit of this development host does not establish safety on other hosts.
+Generated per-workload V2 `jobs` configs, ledgers, and reports are ignored by Git.
+They must be created locally for the chosen workload/profile, not copied from
+another developer's test run.
+
+Repository-relative testplan paths are resolved from the actual repository root,
+not a script/config parent. V3 relative runtime paths still resolve from the
+selected config directory. Nothing in this consolidation registers tasks,
+changes active jobs, or moves recordings and external runtime results.
+
+Offline relocation checks from the repository root:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\utilities\open_source\scenario_automation\tests\relocation_test.ps1
+```
+
+These check canonical entry points and failure exit codes, unchanged configs
+under `-WhatIf`, nested config roots, and migrated report/testplan paths.
+Version-specific tests remain under each version's `tests` folder.
+
+## Workload generation
+
 The `workloadgen` custom agent creates one platform-specific HOBL keyboard workload by reading a CSV directly, with optional explicit references to existing libraries and mandatory performance setup/teardown on Windows. Its instructions, including input checks and output review, live in `.github\agents\workloadgen.agent.md`.
 
 No reader, generator, test, or validator script is used. Once the inputs are complete and unambiguous, the agent interprets the CSV, authors the scenario files directly, and reviews and repairs them against the input without requesting interpretation confirmation or approval.
@@ -83,3 +126,105 @@ Within `Run Test`, it generates one flat `Type`, `Delay`, or `Include` action pe
 The agent re-reads the CSV and generated files itself. If any check fails, it rewrites the affected files created during the task and repeats the complete review until all checks pass, without seeking approval. It never overwrites a pre-existing scenario or changes the source CSV. Questions are limited to missing inputs, invalid or unsupported data, and unresolved ambiguities that prevent correct generation.
 
 It does not create or invoke validation scripts or tests, and it does not claim that direct review proves successful execution on a DUT.
+
+## Execute an existing workload
+
+After generation, select the separate
+[`workload-execute` agent](../../../.github/agents/workload-execute.agent.md).
+It creates a flat testplan for one existing Windows workload and uses
+`utilities\open_source\scenario_automation\automation_v2` for explicitly requested execution. It does not change the
+workloadgen authoring contract or execute anything merely because a workload was
+created. Execution inputs can accompany the original generation request for a
+later handoff, but generation must finish before this agent proceeds.
+
+Minimal preparation request (no HOBLweb access, registration, or submission):
+
+```text
+Prepare execution for the generated workload.
+workload: <existing_workload>
+profiles: [<target_profile>]
+execution_mode: prepare
+```
+
+Schedule the existing workload:
+
+```text
+workload: <existing_workload>
+profiles: [<target_profile>]
+run_type: <measurement_mode>
+execution_mode: schedule
+frequency: Weekly
+day_of_week: Monday
+time: "22:00"
+runs_per_trigger: 2
+iterations: 1
+email_enabled: false
+```
+
+`execution_mode` supports `prepare` (default), `schedule`, `run_now`, and `both`.
+`run_now` alone needs no frequency/time; `both` explicitly authorizes immediate
+submission as well as future recurrence. For Daily omit day fields; for Monthly
+replace `day_of_week` with `day_of_month: 1` (valid range 1-28). Time is the
+scheduling host's local time; the agent reports its timezone and blocks ambiguous
+or unsupported requests.
+
+The agent automatically resolves routine execution parameters from the workload,
+selected profile, library/tool definitions, and unambiguous same-workload context.
+It writes iterations, resolved run type, and necessary nonsecret overrides into
+the testplan, while leaving already-valid optional settings inherited. It puts
+profiles, cycle counts, server, and cadence in the execution config. It reports
+the sources of derived values; it never dumps profiles or secrets into plans.
+
+Required choices are an unambiguous existing workload and target profile(s).
+Run type may be omitted when established by that workload's execution context
+or effective configuration; otherwise the agent asks rather than guessing
+Power versus Perf. Scheduled modes additionally need cadence/time and the
+corresponding day. If time is explicitly delegated ("any time"), the agent
+chooses 22:00 host local time for a new isolated schedule and reports it.
+CSV and author need not be provided again. Whole-plan cycles and workload-row
+iterations both default to 1. Optional inputs include tools, parameter overrides,
+testplan name/template, verified profile directory/server, config/task selection,
+and report email settings. The agent definition documents each input.
+
+For an established workload/profile, a short request is sufficient:
+
+```text
+Run <existing_workload> once on <target_profile>.
+Resolve and write the required routine parameters automatically.
+Derive measurement settings from this workload and profile.
+Do not create a schedule.
+Ask only if a major required choice cannot be resolved safely.
+```
+
+Replace angle-bracket placeholders with your workload, profile, and measurement
+mode where specified. These are generic examples, not defaults for a particular
+application, DUT, toolset, or measurement mode. Unrelated prior runs are not
+sources for a new workload's parameter values.
+
+Natural-language run intent is accepted; a separate `execution_mode` field is
+not required when the intent is clear. A rerun reuses its established settings,
+but never grants permission to add a schedule. Different required per-profile
+row overrides produce separate generated testplans automatically. Identical
+plans are reused; conflicting auto-generated filenames get an unused suffix.
+The agent asks only for material unresolved choices or permissions after
+discovery, not routine defaults, filenames, or interpretation confirmation.
+It does not invent assets, bypass runtime blockers, or disable checks to pass.
+
+By default the agent creates `testplans\<workload>_execute.ps1` and a dedicated
+config under `utilities\open_source\scenario_automation\automation_v2\jobs\<workload>_execute`, using task name
+`HOBL Workload <workload>_execute`. Different schedules must not share a config.
+Existing shared jobs are preserved; changing their schedule or settings requires
+specific approval. A reference such as `abl_enterprise.ps1` is not permission to
+copy charging, UTC, background activity, or unrelated parameter overrides.
+
+Before submitting, the agent checks the workload and dependencies in each
+profile's actual HOBL runtime, host/DUT readiness, HOBLweb/Poke availability, and
+active/pending queue conflicts. It validates testplan rows with the existing
+parser and uses the scheduler's non-interactive `-WhatIf` path before registration.
+Registration requires an elevated PowerShell session; unavailable privileges
+produce a blocked result and an operator command, never bypassed elevation.
+Uncertain submissions are inspected rather than blindly retried.
+
+See [unattended registration](./automation_v2/README.md#unattended-registration-and-execution-agent)
+for command-line switches and limitations. No real workload execution is
+performed as a test of the agent implementation.

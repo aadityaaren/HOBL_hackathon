@@ -43,7 +43,7 @@ try {
     if (-not [IO.Path]::IsPathRooted($OutputRoot)) { $OutputRoot = Join-Path $context.RuntimeRoot $OutputRoot }
     $OutputRoot = [IO.Path]::GetFullPath($OutputRoot)
 
-    . (Join-Path $context.RepoRoot 'automation_v2\lib\report.ps1')
+    . (Join-Path $context.RepoRoot 'utilities\open_source\scenario_automation\automation_v2\lib\report.ps1')
 
     $files = @()
     foreach ($file in @(Get-ChildItem -LiteralPath $sourceRoot -Recurse -Filter 'daily_report_*.jsonl' -File)) {

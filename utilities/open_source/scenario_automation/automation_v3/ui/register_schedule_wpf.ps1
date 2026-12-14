@@ -10,8 +10,9 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 
 $v3Root = Split-Path -Parent $PSScriptRoot
-$repoRoot = Split-Path -Parent $v3Root
-if (-not $ConfigPath) { $ConfigPath = Join-Path $v3Root 'automation.config.json' }
+. (Join-Path (Split-Path -Parent $v3Root) 'paths.ps1')
+$repoRoot = Get-HoblAutomationRepositoryRoot
+if (-not $ConfigPath) { $ConfigPath = Get-HoblAutomationDefaultConfig -Version automation_v3 -FileName 'automation.config.json' }
 $xamlPath = Join-Path $PSScriptRoot 'scheduler.xaml'
 $allowedProfilesPath = Join-Path $PSScriptRoot 'allowed_profiles.json'
 $profilesDir = Join-Path (Split-Path -Qualifier $PSScriptRoot) 'profiles'
@@ -21,7 +22,7 @@ $manageTaskPath = Join-Path $v3Root 'manage_task.ps1'
 $removeJobPath = Join-Path $v3Root 'remove_job.ps1'
 $removeAllJobsPath = Join-Path $v3Root 'remove_all_jobs.ps1'
 $emailPath = Join-Path $v3Root 'send_report_email.ps1'
-$testplanParser = Join-Path $repoRoot 'automation_v2\lib\testplan.ps1'
+$testplanParser = Join-Path $repoRoot 'utilities\open_source\scenario_automation\automation_v2\lib\testplan.ps1'
 $allowedPlans = [ordered]@{
     hobl = 'testplans/hobl.ps1'
     mincp_only = 'testplans/mincp_only.ps1'

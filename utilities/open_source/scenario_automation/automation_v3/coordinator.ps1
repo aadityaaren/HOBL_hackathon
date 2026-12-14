@@ -61,7 +61,7 @@ try {
     $expected=@($context.Config.jobs|Where-Object{Test-V3JobDue $_ $Date})
     if($expected.Count -eq 0){&$log "Coordinator: no enabled jobs were due on $($Date.ToString('yyyy-MM-dd')); no report or email created.";Exit 0}
 
-    $v2Lib=Join-Path $context.RepoRoot 'automation_v2\lib'
+    $v2Lib=Join-Path $context.RepoRoot 'utilities\open_source\scenario_automation\automation_v2\lib'
     . (Join-Path $v2Lib 'submit.ps1')
     . (Join-Path $v2Lib 'report.ps1')
     . (Join-Path $v2Lib 'email.ps1')

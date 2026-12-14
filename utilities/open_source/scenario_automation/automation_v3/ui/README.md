@@ -17,7 +17,7 @@ shortcut to the EXE is supported; moving just the EXE is not.
 Build or rebuild the EXE locally (no package downloads required):
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\automation_v3\ui\build_launcher.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\utilities\open_source\scenario_automation\automation_v3\ui\build_launcher.ps1
 ```
 
 The generated EXE is unsigned and ignored by Git. Windows may show an unknown
@@ -30,27 +30,29 @@ Alternatively, launch the script directly:
 Open Windows PowerShell 5.1 as Administrator from the repository root:
 
 ```powershell
-.\automation_v3\ui\register_schedule_wpf.ps1
+.\utilities\open_source\scenario_automation\automation_v3\ui\register_schedule_wpf.ps1
 ```
 
 Validate dependencies and configuration without opening the window or changing anything:
 
 ```powershell
-.\automation_v3\ui\register_schedule_wpf.ps1 -ValidateOnly
+.\utilities\open_source\scenario_automation\automation_v3\ui\register_schedule_wpf.ps1 -ValidateOnly
 ```
 
 Open a safe preview with save and task-management actions disabled:
 
 ```powershell
-.\automation_v3\ui\register_schedule_wpf.ps1 -Preview
+.\utilities\open_source\scenario_automation\automation_v3\ui\register_schedule_wpf.ps1 -Preview
 ```
 
-The UI reads and writes `automation_v3/automation.config.json`. A timestamped backup is created before each save.
+The UI defaults to `automation.config.json` beside the parent V3 implementation.
+Pass `-ConfigPath` to select another
+config explicitly. A timestamped backup is created before each save.
 
 ## Workflow
 
 1. Choose a common Once, Daily, Weekly, or Monthly schedule. Once requires a future run date and time and creates a non-recurring worker trigger.
-2. In the required DUT list, check each available DUT to add. No scenario set is selected by default; explicitly choose exactly one of **HOBL scenarios**, **MinCP scenarios**, **MinCP New Outlook**, or **ETL trace scenarios**, then set its run count. **MinCP New Outlook** uses [Mincp_NewOutlook.ps1](../../testplans/Mincp_NewOutlook.ps1).
+2. In the required DUT list, check each available DUT to add. No scenario set is selected by default; explicitly choose exactly one of **HOBL scenarios**, **MinCP scenarios**, **MinCP New Outlook**, or **ETL trace scenarios**, then set its run count. **MinCP New Outlook** uses [Mincp_NewOutlook.ps1](../../../../../testplans/Mincp_NewOutlook.ps1).
 3. Existing configured DUTs are shaded and read-only so they cannot be scheduled twice. Adding another DUT preserves every existing DUT configuration and task.
 4. When combined report email is enabled, enter the recipients and an exact future local send date and time.
 5. Select **Save and register independent tasks**. Only newly checked DUTs receive new worker tasks; existing workers are not reconfigured.

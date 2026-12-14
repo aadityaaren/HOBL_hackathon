@@ -8,6 +8,7 @@
 # To re-register (e.g. after changing the trigger time), just run again —
 # the -Force flag overwrites the existing task.
 
+[CmdletBinding(SupportsShouldProcess)]
 param(
     [string]$TaskName     = "HOBL Daily Automation",
     [string]$Time         = "00:00",
@@ -18,11 +19,35 @@ param(
     [ValidateSet("", "Daily", "Weekly", "Monthly")]
     [string]$Frequency    = "",
     [string]$DayOfWeek    = "",      # used when Frequency = Weekly  (e.g. Monday)
-    [int]   $DayOfMonth   = 0        # used when Frequency = Monthly (1-28)
+    [int]   $DayOfMonth   = 0,       # used when Frequency = Monthly (1-28)
+
+    [switch]$NonInteractive,
+    [string]$ConfigPath = "",
+    [string]$ProfilesDir = "",
+    [string[]]$Profile = @(),
+    [string]$Testplan = "",
+    [int]$RunsPerDay = 1,
+    [switch]$UpdateExistingJob,
+    [switch]$AllowScheduleChange
 )
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = "Stop"
+$scriptDrive = Split-Path -Qualifier $PSScriptRoot
+. (Join-Path (Split-Path -Parent $PSScriptRoot) 'paths.ps1')
+$repoRoot = Get-HoblAutomationRepositoryRoot
+if (-not $ConfigPath) { $ConfigPath = Get-HoblAutomationDefaultConfig -Version automation_v2 -FileName 'schedule.config.json' }
+if (-not $ProfilesDir) { $ProfilesDir = "$scriptDrive\profiles" }
+$ConfigPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ConfigPath)
+$ProfilesDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ProfilesDir)
+if ($WhatIfPreference -and -not $NonInteractive) {
+    throw " ERROR - Use -NonInteractive with -WhatIf to validate without changing configuration or tasks."
+}
+if (-not $NonInteractive -and (
+    $Profile.Count -gt 0 -or $Testplan -or $PSBoundParameters.ContainsKey('RunsPerDay') -or
+    $UpdateExistingJob -or $AllowScheduleChange)) {
+    throw " ERROR - Job command-line parameters require -NonInteractive."
+}
 
 # Default the script path relative to this file's location so the task points
 # at the same automation_v2\ folder this script lives in.
@@ -30,9 +55,30 @@ if (-not $DailyRunPath) {
     $DailyRunPath = Join-Path $PSScriptRoot "daily_run.ps1"
 }
 
-if (-not (Test-Path $DailyRunPath)) {
+if (-not (Test-Path -LiteralPath $DailyRunPath -PathType Leaf)) {
     Write-Host " ERROR - daily_run.ps1 not found at: $DailyRunPath" -ForegroundColor Red
     Exit 1
+}
+$DailyRunPath = (Resolve-Path -LiteralPath $DailyRunPath -ErrorAction Stop).ProviderPath
+
+$prepared = $null
+if ($NonInteractive) {
+    if ([string]::IsNullOrWhiteSpace($TaskName) -or $TaskName -match '[\\/:*?"<>|\r\n]' -or $TaskName -ne $TaskName.Trim()) {
+        throw " ERROR - Supply a nonblank root-level task name without path separators or special characters."
+    }
+    . (Join-Path $PSScriptRoot "lib\testplan.ps1")
+    . (Join-Path $PSScriptRoot "lib\schedule.ps1")
+    $prepared = New-HoblScheduleConfiguration -ConfigPath $ConfigPath -RepoRoot $repoRoot `
+        -ProfilesDir $ProfilesDir -Profile $Profile -Testplan $Testplan -RunsPerDay $RunsPerDay `
+        -Frequency $Frequency -Time $(if ($PSBoundParameters.ContainsKey('Time')) { $Time } else { '' }) `
+        -DayOfWeek $DayOfWeek -DayOfMonth $DayOfMonth `
+        -UpdateExistingJob:$UpdateExistingJob -AllowScheduleChange:$AllowScheduleChange
+    Write-Host "Configuration: $ConfigPath"
+    Write-Host "Profiles directory: $ProfilesDir"
+    Write-Host "Schedule uses host local time: $Frequency at $Time ($([TimeZoneInfo]::Local.Id))"
+    if (-not $PSCmdlet.ShouldProcess("$TaskName; $ConfigPath", "Register schedule and save validated jobs (no immediate execution)")) {
+        return
+    }
 }
 
 # Require admin — Register-ScheduledTask for SYSTEM/HIGHEST needs it.
@@ -51,9 +97,6 @@ if (-not $isAdmin) {
 # REPLACE jobs[] (after backing the file up to .bak). N = leave the file as
 # is and just register the task with the existing -Time param.
 # ---------------------------------------------------------------------------
-$configPath = Join-Path $PSScriptRoot "schedule.config.json"
-$repoRoot   = Split-Path -Parent $PSScriptRoot
-$profilesDir = "C:\profiles"
 
 function Read-NonEmpty {
     param([string]$Prompt)
@@ -197,6 +240,7 @@ function Read-Testplan {
 # the existing schedule.config.json "schedule" block when present. The chosen
 # cadence is persisted back into the config so re-registering reuses it.
 # ---------------------------------------------------------------------------
+if (-not $NonInteractive) {
 $cfgSchedule = $null
 if (Test-Path $configPath) {
     try {
@@ -309,13 +353,29 @@ if ($change -match '^[Yy]') {
 }
 Write-Host ""
 
+} else {
+    switch ($Frequency) {
+        "Daily"   { $scheduleDesc = "daily at $Time" }
+        "Weekly"  { $scheduleDesc = "weekly on $DayOfWeek at $Time" }
+        "Monthly" { $scheduleDesc = "monthly on day $DayOfMonth at $Time" }
+    }
+}
+
 Write-Host "Registering scheduled task '$TaskName'..."
 Write-Host "  Trigger: $scheduleDesc"
 Write-Host "  Action:  powershell.exe -File $DailyRunPath"
 
+$taskArguments = "-ExecutionPolicy Bypass -NoProfile -File `"$DailyRunPath`" -configPath `"$ConfigPath`""
+if ($NonInteractive) {
+    $rootTasks = @(Get-ScheduledTask -TaskPath "\" -ErrorAction Stop)
+    $isDefaultConfig = $ConfigPath -eq (Get-HoblAutomationDefaultConfig -Version automation_v2 -FileName 'schedule.config.json')
+    Assert-HoblScheduleTaskOwnership -Tasks $rootTasks -TaskName $TaskName `
+        -TaskArguments $taskArguments -DailyRunPath $DailyRunPath -IsDefaultConfig $isDefaultConfig
+}
+
 $action = New-ScheduledTaskAction `
     -Execute "powershell.exe" `
-    -Argument "-ExecutionPolicy Bypass -NoProfile -File `"$DailyRunPath`""
+    -Argument $taskArguments
 
 # WakeToRun: wake the host from sleep at trigger time.
 # StartWhenAvailable: if the host was off at trigger time, run as soon as it comes back.
@@ -329,7 +389,7 @@ $settings = New-ScheduledTaskSettingsSet `
     -MultipleInstances IgnoreNew `
     -ExecutionTimeLimit (New-TimeSpan -Hours 0)
 
-$taskDescription = "HOBL automation: re-submits HOBLweb plan templates listed in automation_v2\schedule.config.json on the configured cadence ($scheduleDesc) with AutoResubmit set so HOBLweb auto-cycles them runsPerDay times."
+$taskDescription = "HOBL automation: submits testplans listed in $ConfigPath ($scheduleDesc) with AutoResubmit set so HOBLweb cycles them runsPerDay times per trigger."
 
 if ($Frequency -eq "Monthly") {
     # PowerShell's New-ScheduledTaskTrigger has no -Monthly switch, and neither
@@ -338,7 +398,7 @@ if ($Frequency -eq "Monthly") {
     # So create the whole monthly task with schtasks.exe (which takes a literal
     # day-of-month via /d and quotes the action correctly), then apply the same
     # rich settings the daily/weekly path uses.
-    $trCmd = "powershell.exe -ExecutionPolicy Bypass -NoProfile -File `"$DailyRunPath`""
+    $trCmd = "powershell.exe $taskArguments"
     schtasks.exe /create /tn $TaskName /tr $trCmd /sc MONTHLY /mo 1 /d $DayOfMonth `
         /st $Time /ru "SYSTEM" /rl HIGHEST /f | Out-Null
     if ($LASTEXITCODE -ne 0) {
@@ -353,6 +413,9 @@ if ($Frequency -eq "Monthly") {
     try {
         Set-ScheduledTask -TaskName $TaskName -Settings $settings | Out-Null
     } catch {
+        if ($NonInteractive) {
+            throw " ERROR - Monthly task was created but its settings failed; configuration was not saved. Inspect '$TaskName'. $($_.Exception.Message)"
+        }
         Write-Host " WARN - monthly task created, but applying extended settings failed: $($_.Exception.Message)" -ForegroundColor Yellow
     }
 } else {
@@ -367,6 +430,14 @@ if ($Frequency -eq "Monthly") {
         -User        "SYSTEM" `
         -RunLevel    Highest `
         -Force | Out-Null
+}
+
+if ($NonInteractive) {
+    try {
+        Save-HoblScheduleConfiguration -Path $ConfigPath -Prepared $prepared
+    } catch {
+        throw " ERROR - Task '$TaskName' may already be registered but configuration was not saved. Inspect the task before retrying. $($_.Exception.Message)"
+    }
 }
 
 Write-Host ""
@@ -388,7 +459,7 @@ Write-Host "  schtasks /delete /tn `"$TaskName`" /f           # remove"
 # The recipient default comes from the config's "email" block.
 # ---------------------------------------------------------------------------
 $emailScript = Join-Path $PSScriptRoot "send_report_email.ps1"
-if (Test-Path $emailScript) {
+if (-not $NonInteractive -and (Test-Path $emailScript)) {
     # Pull defaults from schedule.config.json's email block, if present.
     $emailTo   = ""
     $emailDefaultEnabled = $true

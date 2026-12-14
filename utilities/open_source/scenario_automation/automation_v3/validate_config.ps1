@@ -8,7 +8,7 @@ try {
         foreach ($item in $errors) { Write-Host " ERROR - $item" -ForegroundColor Red }
         Exit 1
     }
-    . (Join-Path $context.RepoRoot 'automation_v2\lib\testplan.ps1')
+    . (Join-Path $context.RepoRoot 'utilities\open_source\scenario_automation\automation_v2\lib\testplan.ps1')
     foreach ($job in @($context.Config.jobs | Where-Object { $_.enabled })) {
         $testplan = [string]$job.testplan
         if (-not [System.IO.Path]::IsPathRooted($testplan)) { $testplan = Join-Path $context.RepoRoot $testplan }

@@ -1,5 +1,13 @@
 # HOBL Daily Automation v2
 
+Implementation now lives in `utilities\open_source\scenario_automation\automation_v2`.
+The root-level compatibility scripts were removed after an administrator
+dependency audit. Default `schedule.config.json`, scoped `jobs`, and reports
+now live beside this implementation. With no `-ConfigPath`, scripts use this
+directory's default config; an explicit config can live elsewhere.
+Relative testplans always resolve from the repository root, not this folder.
+No tasks were re-registered or started by relocation.
+
 A thin scheduler that re-submits HOBL plans on a daily cadence, fully unattended.
 The actual workload execution, queueing, retries and dashboards stay in HOBLweb —
 this layer only **presses Submit at the right time**.
@@ -14,7 +22,7 @@ source of truth; HOBLweb just runs what we POST to `/plan/Create`.
 
 You write (or already have) a HOBL testplan `.ps1` under `testplans/` — a flat
 list of `.\hobl.cmd -p $ARGS[0] -s <scenario> <key>=<value> ...` lines.
-[testplans/power_workloads.ps1](../testplans/power_workloads.ps1) is the worked
+[testplans/power_workloads.ps1](../../../../testplans/power_workloads.ps1) is the worked
 example.
 
 Add a job to `schedule.config.json` pointing at that file plus a `profile` and
@@ -78,16 +86,16 @@ when running non-elevated against a SYSTEM-owned task), pre-flight logs a
 :: 2. Edit schedule.config.json: set 'profile', 'testplan', 'runsPerDay'.
 
 :: 3. Smoke-test without submitting (parses + builds + logs the JSON body):
-powershell -ExecutionPolicy Bypass -File c:\hobl\automation_v2\daily_run.ps1 -DryRun
+powershell -ExecutionPolicy Bypass -File .\utilities\open_source\scenario_automation\automation_v2\daily_run.ps1 -DryRun
 
 :: 4. Smoke-test with a real submit:
-powershell -ExecutionPolicy Bypass -File c:\hobl\automation_v2\daily_run.ps1
+powershell -ExecutionPolicy Bypass -File .\utilities\open_source\scenario_automation\automation_v2\daily_run.ps1
 
 :: 5. Register the daily trigger (ADMIN PowerShell):
-powershell -ExecutionPolicy Bypass -File c:\hobl\automation_v2\register_schedule.ps1
+powershell -ExecutionPolicy Bypass -File .\utilities\open_source\scenario_automation\automation_v2\register_schedule.ps1
 
 ::    To register at a different time of day (default 00:00), pass -Time HH:MM:
-powershell -ExecutionPolicy Bypass -File c:\hobl\automation_v2\register_schedule.ps1 -Time "02:30"
+powershell -ExecutionPolicy Bypass -File .\utilities\open_source\scenario_automation\automation_v2\register_schedule.ps1 -Time "02:30"
 
 :: 6. Force-fire the registered task immediately (best end-to-end test):
 schtasks /run /tn "HOBL Daily Automation"
@@ -143,11 +151,95 @@ You can also pass it non-interactively to skip the prompts:
 .\register_schedule.ps1 -Frequency Monthly -DayOfMonth 1     -Time "00:00"
 ```
 
+These cadence flags skip only the cadence prompts. Without `-NonInteractive`,
+the configuration and email questions still appear.
+
+### Unattended registration and execution agent
+
+Select the repository's [workload-execute agent](../../../../.github/agents/workload-execute.agent.md)
+to create a testplan for an existing Windows workload, validate profiles/runtime
+artifacts, and prepare, schedule, or submit the requested work. See the
+[prompt examples](../README.md#execute-an-existing-workload).
+Generation alone never authorizes execution.
+
+`register_schedule.ps1 -NonInteractive` performs no `Read-Host` prompts, never
+submits a plan, and does not register or change email settings. Supply explicit
+`-Frequency` and `-Time`; Weekly also requires `-DayOfWeek` and Monthly requires
+`-DayOfMonth` (1-28). Time is local to the scheduling host, including Windows
+DST/catch-up behavior. There is no one-time/date or multiple-times-per-day mode.
+
+From the repository root, validate without elevation, Task Scheduler access,
+network calls, or writes:
+
+```powershell
+.\utilities\open_source\scenario_automation\automation_v2\register_schedule.ps1 -NonInteractive `
+    -ConfigPath .\utilities\open_source\scenario_automation\automation_v2\jobs\powerpoint_launch_execute\schedule.config.json `
+    -TaskName "HOBL Workload powerpoint_launch_execute" `
+    -ProfilesDir "$((Split-Path -Qualifier $PWD.Path))\profiles" `
+    -Profile "MY_DUT_PROFILE" -Testplan .\testplans\powerpoint_launch_execute.ps1 `
+    -RunsPerDay 2 -Frequency Weekly -DayOfWeek Monday -Time "22:00" -WhatIf
+```
+
+The config must already exist as a JSON object with a `jobs` array (an empty
+array is allowed when adding the first job). The profile and testplan must
+exist; profile names exclude `.ini`. Verify the actual host's profiles directory
+instead of assuming the example's script-drive fallback matches HOBLweb.
+Removing `-WhatIf` requires Administrator privileges and registers the task.
+`-WhatIf` is supported only with `-NonInteractive`.
+
+- `-Profile` accepts a string array; all profiles share the supplied testplan.
+  Supply both `-Profile` and `-Testplan`, or neither to retain all current jobs.
+  Testplans accept a bare name under `testplans`, a repo-relative path, or an
+  absolute `.ps1` path. Relative config/profile-directory paths use the caller's
+  current directory. Task actions store absolute runner/config paths.
+- Matching profile/testplan jobs are reused without duplication. Unrelated jobs,
+  order, disabled status, and config extension fields are preserved.
+- `-UpdateExistingJob` explicitly permits changing a matching job's repetitions
+  or re-enabling it. Without this flag, conflicting settings fail.
+- `-AllowScheduleChange` explicitly permits moving the shared cadence when a
+  config has existing jobs, including a config missing its previous schedule.
+  It affects **all jobs in that config**. Prefer a separate config and task
+  when the new workload needs a different time.
+- An unrelated same-name task, a disabled task, or another root task with the
+  same runner/config arguments blocks unattended registration. The agent also
+  inspects the task inventory; alternate argument spellings and tasks in other
+  folders must not be used to register the same jobs twice.
+- Config validation precedes registration. Config is saved atomically with a
+  uniquely named `.bak` only after successful task registration/settings. A
+  detected concurrent config edit is not overwritten. Task/config operations
+  are not transactional: a late save/settings failure may leave a registered
+  task; inspect it before retrying. Do not edit the config concurrently.
+
+`RunsPerDay` is the historical name for **whole-plan cycles per trigger**, even
+on Weekly/Monthly schedules; it does not distribute runs across a day.
+`global:iterations` independently controls repetitions of each workload row.
+
+Immediate submission is a separate authorized operation:
+
+```powershell
+.\utilities\open_source\scenario_automation\automation_v2\daily_run.ps1 -configPath <scoped-config-path> -DryRun
+# After inspecting the proposed profiles/rows and explicitly authorizing a run:
+.\utilities\open_source\scenario_automation\automation_v2\daily_run.ps1 -configPath <scoped-config-path>
+```
+
+The scoped config must contain only the intended jobs. `daily_run.ps1 -DryRun`
+contacts HOBLweb and creates logs/locks, unlike registration `-WhatIf`, but does
+not submit. Never run a shared scheduled task merely to test one new workload.
+The runner's overlap guard checks Active plans; the execution agent additionally
+checks Pending/stopping plans to avoid duplicates. Submission/exit code 0 is not
+proof that every workload row and requested cycle passed.
+
+Focused, isolated tests (no task registration, network, or DUT changes):
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\utilities\open_source\scenario_automation\automation_v2\tests\schedule_test.ps1
+```
+
 ## Testplan `.ps1` constraints
 
 The testplan parser handles the same shape HOBLweb's own "Load Plan from .ps1"
 view requires: a flat list of invocations, no PowerShell variables / loops /
-conditionals. From [testplans/power_workloads.ps1](../testplans/power_workloads.ps1):
+conditionals. From [testplans/power_workloads.ps1](../../../../testplans/power_workloads.ps1):
 
 ```powershell
 .\hobl.cmd -p $ARGS[0] -s charge_off global:run_type=Misc global:post_run_delay=30
@@ -249,7 +341,7 @@ changes.
 | `email.to`          | required for email | Recipient list (`;`-separated). Overridden by `send_report_email.ps1 -Send -To`. |
 | `jobs[].name`       | required | Free-text label used in logs. |
 | `jobs[].profile`    | required | HOBLweb profile name (the DUT). |
-| `jobs[].testplan`   | required | Path to a HOBL testplan `.ps1` file. Relative paths resolve to the repo root (the parent of `automation_v2\`). |
+| `jobs[].testplan`   | required | Path to a HOBL testplan `.ps1` file. Relative paths resolve to the discovered repository root, independently of script/config location. |
 | `jobs[].runsPerDay` | required | `1` = single run; `N` sets `AutoResubmit = N-1`. |
 | `jobs[].enabled`    | required | Set `false` to pause without removing. |
 | `jobs[].planName`   | optional | Override the auto-derived plan name (default: testplan filename without extension). |

@@ -1,5 +1,7 @@
 # Shared configuration, path, state, logging, and lock helpers for Automation V3.
 
+. (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'paths.ps1')
+
 function Get-HoblV3SafeId {
     param([Parameter(Mandatory)][string]$Value)
     $safe = ($Value.Trim().ToLowerInvariant() -replace '[^a-z0-9._-]', '-') -replace '-+', '-'
@@ -10,7 +12,7 @@ function Get-HoblV3SafeId {
 
 function Get-HoblV3ProfileInfo {
     param([Parameter(Mandatory)][string]$HoblDut)
-    $profilesDir = 'C:\profiles'
+    $profilesDir = Join-Path (Split-Path -Qualifier $PSScriptRoot) 'profiles'
     if (-not (Test-Path -LiteralPath $profilesDir -PathType Container)) { throw "HOBL profiles directory not found: $profilesDir" }
     $requested = [System.IO.Path]::GetFileNameWithoutExtension($HoblDut.Trim())
     $profileFiles = @(Get-ChildItem -LiteralPath $profilesDir -File -Filter '*.ini' | Where-Object { $_.BaseName -ieq $requested })
@@ -46,15 +48,15 @@ function Assert-HoblV3ScenariosAvailable {
 
 function Get-HoblV3Config {
     param([string]$ConfigPath = '')
-    if (-not $ConfigPath) { $ConfigPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'automation.config.json' }
+    if (-not $ConfigPath) { $ConfigPath = Get-HoblAutomationDefaultConfig -Version automation_v3 -FileName 'automation.config.json' }
     $ConfigPath = [System.IO.Path]::GetFullPath($ConfigPath)
     if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) { throw "Config not found: $ConfigPath" }
     try { $cfg = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json }
     catch { throw "Could not parse config '$ConfigPath': $($_.Exception.Message)" }
 
     $v3Root = Split-Path -Parent $ConfigPath
-    $repoRoot = Split-Path -Parent $v3Root
-    $runtimeRoot = if ($cfg.runtimeRoot) { [string]$cfg.runtimeRoot } else { 'C:\hobl_results\automation_v3' }
+    $repoRoot = Get-HoblAutomationRepositoryRoot
+    $runtimeRoot = if ($cfg.runtimeRoot) { [string]$cfg.runtimeRoot } else { Join-Path (Split-Path -Qualifier $PSScriptRoot) 'hobl_results\automation_v3' }
     if (-not [System.IO.Path]::IsPathRooted($runtimeRoot)) { $runtimeRoot = Join-Path $v3Root $runtimeRoot }
     $runtimeRoot = [System.IO.Path]::GetFullPath($runtimeRoot)
 
@@ -269,7 +271,7 @@ function Assert-HoblV3RemovalState {
     $planId = [int]$State.headPlanId
     if ($planId -le 0) { throw "Job '$JobId' has no blocking PlanID. Cannot verify that removal is safe." }
     if (-not (Get-Command Get-HoblPlans -ErrorAction SilentlyContinue)) {
-        . (Join-Path $Context.RepoRoot 'automation_v2\lib\submit.ps1')
+        . (Join-Path $Context.RepoRoot 'utilities\open_source\scenario_automation\automation_v2\lib\submit.ps1')
     }
     $timeout = if ($Context.Config.submit.timeoutSec) { [int]$Context.Config.submit.timeoutSec } else { 30 }
     $plans = @(Get-HoblPlans -BaseUrl $Context.Config.hoblwebBaseUrl -TimeoutSec $timeout)
