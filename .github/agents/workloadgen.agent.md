@@ -49,7 +49,8 @@ Existing scenarios may be read as implementation references. Explicitly selected
 - One CSV creates one platform-specific scenario.
 - For Windows, generate exactly `Information`, `Setup`, `Run Test`, and `Teardown` in that order, following the mandatory lifecycle rules below.
 - For macOS, preserve the existing behavior: generate exactly `Information` followed by `Run Test`, without `Setup`, `Teardown`, or either Windows performance library.
-- Supported operations: press one keyboard key, press one keyboard shortcut, type literal text, wait for a duration, or invoke one existing library with `library <path>`.
+- Supported operations: press one keyboard key, press one keyboard shortcut, emit one continuous sequential key sequence, type literal text, wait for a duration, or invoke one existing library with `library <path>`.
+- In `Press` actions, distinguish held-modifier chords (`Ctrl+S`) from sequential keys (`Alt+Alt+N+P+C`, with Alt released before the letters). A continuous sequence is one `Type` operation; preserve its verified modifier emissions and releases. Do not combine separate CSV records or merge across readiness barriers.
 - Do not author mouse input, coordinates, captures, image checks, shell commands, code blocks, loops, conditions, or visual element selection from CSV instructions. Selected existing libraries may internally use these HOBL-supported operations; inspect them rather than rejecting them solely for not being keyboard-only.
 - Every action record must contain exactly one operation.
 - Disabled records are reviewed but not generated.
@@ -105,6 +106,8 @@ Require these headers exactly once, in any order:
 ```csv
 sequence,scenario,actions,inter-action_delay_seconds,expected_result,enabled,notes
 ```
+
+For `Type literal text "..."`, the first double quote after `literal text` and the final double quote in the decoded action delimit the payload. Everything between them, including embedded quotes and leading or trailing whitespace, is literal. Apply CSV quoting separately; do not remove embedded payload quotes.
 
 Interpret standard comma-separated CSV quoting: quoted commas, doubled quotes, and embedded newlines belong to the same field or record. Do not split quoted fields on commas or treat every physical line as an action. Preserve literal text, spaces inside quoted text, Unicode, and punctuation. Ignore entirely empty records only. Block malformed quoting, duplicate or missing headers, and records whose field counts do not match the header. Do not silently discard unexpected columns; ask what they mean.
 
