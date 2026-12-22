@@ -1,0 +1,537 @@
+"use strict";
+
+const $ = id => document.getElementById(id);
+const state = {
+  health: null, runs: [], run: null, requests: [], events: [], cursor: 0,
+  view: "runs", metrics: null, starting: false, startRequest: null, submittedAnswers: new Set(),
+  questionKey: null, specKey: "", polling: false, inputEpoch: 0, resultsEpoch: 0, selectionEpoch: 0,
+};
+
+function node(tag, attrs = {}, ...children) {
+  const element = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (key.startsWith("on")) element.addEventListener(key.slice(2), value);
+    else if (key === "class") element.className = value;
+    else if (key === "text") element.textContent = value;
+    else if (value !== false && value != null) element.setAttribute(key, value === true ? "" : value);
+  }
+  for (const child of children.flat(Infinity)) {
+    if (child != null) element.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+  return element;
+}
+function button(text, action, kind = "quiet") {
+  return node("button", {type: "button", class: kind, onclick: () => safe(action)}, text);
+}
+function notice(text = "") { $("notice").textContent = text; $("notice").hidden = !text; }
+async function safe(action) {
+  try { await action(); } catch (error) { notice(error.message || String(error)); }
+}
+async function api(path, body) {
+  const response = await fetch(path, {
+    method: body === undefined ? "GET" : "POST", credentials: "same-origin",
+    headers: body === undefined ? {} : {"Content-Type": "application/json", "X-Factory-Request": "1"},
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const result = await response.json();
+  if (!response.ok) throw Object.assign(new Error(result.error || `Request failed (${response.status})`), {status: response.status});
+  return result;
+}
+function badge(text) {
+  return node("span", {class: `badge ${String(text).replace(/[^a-z_]/g, "")}`}, text.replaceAll("_", " "));
+}
+function formatTime(value) { return value ? new Date(value).toLocaleString() : "Not reported"; }
+function definition(items) {
+  return node("dl", {class: "definition"}, items.map(([name, value]) => [
+    node("dt", {}, name), node("dd", {}, value == null || value === "" ? "Not reported" : String(value)),
+  ]));
+}
+function table(headers, rows, cls = "") {
+  return node("div", {class: "table-scroll"}, node("table", {class: cls},
+    node("thead", {}, node("tr", {}, headers.map(h => node("th", {scope: "col"}, h)))),
+    node("tbody", {}, rows.map(row => node("tr", {}, row.map(cell => node("td", {}, cell))))),
+  ));
+}
+function empty(title, detail) {
+  return node("div", {class: "empty"}, node("h3", {}, title), node("p", {}, detail));
+}
+function setView(view) {
+  state.view = view;
+  document.querySelectorAll(".view").forEach(v => { v.hidden = v.id !== `view-${view}`; });
+  document.querySelectorAll("[data-view]").forEach(b => b.classList.toggle("active", b.dataset.view === view));
+  $("breadcrumb").textContent = {runs: "Runs", new: "New run", workspace: "Run workspace", results: "Results analysis", settings: "Environment"}[view];
+  if (view === "results") safe(loadResults);
+}
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  const action = `Switch to ${theme === "dark" ? "light" : "dark"} theme`;
+  $("theme").title = action;
+  $("theme").setAttribute("aria-label", action);
+}
+function download(name, text, type = "text/plain") {
+  const url = URL.createObjectURL(new Blob([text], {type}));
+  const a = node("a", {href: url, download: name});
+  a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function health() {
+  state.health = await api("/api/health");
+  const h = state.health;
+  $("connection").replaceChildren(badge(h.demo_only ? "Fixture mode" : h.probe.status));
+  $("new-environment").replaceChildren(
+    node("p", {}, h.demo_only ? "Demo mode. Real factory starts are disabled." : h.probe.message),
+  );
+  $("environment").replaceChildren(
+    definition([["Working directory", h.repo], ["Agency executable", h.agency || "Not found on PATH"],
+      ["Checkout commit", h.checkout.commit], ["Checkout references", h.checkout.references],
+      ["Protocol check", h.probe.message], ["Engine", h.probe.agentInfo?.version],
+      ["Local host timezone", h.timezone.join(" / ")], ["Process context", h.host_context]]),
+    node("h2", {}, "Repository agents"),
+    ...Object.entries(h.agents).map(([name, present]) => node("p", {}, badge(present ? "ready" : "failed"), " ", name)),
+    node("p", {class: "muted"}, "No prompt is sent on startup. Agency readiness does not mean a device is ready."),
+  );
+  if (!$("profiles-dir").value && h.profiles_dir) $("profiles-dir").value = h.profiles_dir;
+}
+
+async function refreshRuns() {
+  state.runs = await api("/api/runs");
+  $("run-count").textContent = state.runs.length;
+  const running = state.runs.filter(r => ["working", "starting"].includes(r.status)).length;
+  const attention = state.runs.filter(r => ["needs_input", "awaiting_approval", "failed", "disconnected"].includes(r.status)).length;
+  $("overview").replaceChildren(...[
+    ["Factory runs", state.runs.length], ["Agent working", running],
+    ["Need attention", attention], ["Fixture runs", state.runs.filter(r => r.demo).length],
+  ].map(([label, count]) => node("div", {class: "stat"}, node("div", {class: "label"}, label), node("div", {class: "value"}, count))));
+  renderRuns();
+  const selected = $("result-run").value || state.run?.id || "";
+  $("result-run").replaceChildren(node("option", {value: ""}, "Select a run"),
+    ...state.runs.map(r => node("option", {value: r.id}, `${r.inputs.workload_name}${r.demo ? " [FIXTURE]" : ""} / ${r.inputs.profile}`)));
+  $("result-run").value = selected;
+}
+function renderRuns() {
+  const filter = $("run-filter").value.toLowerCase();
+  const runs = state.runs.filter(r => `${r.inputs.workload_name} ${r.inputs.profile} ${r.status}`.toLowerCase().includes(filter));
+  $("runs-list").replaceChildren(runs.length ? table(
+    ["Workload", "DUT profile", "Agent / stage", "Status", "Mode", "Started", ""],
+    runs.map(r => [
+      node("strong", {}, r.inputs.workload_name, r.demo ? " [FIXTURE]" : ""), r.inputs.profile,
+      `${Object.entries(r.agents).filter(([, a]) => a.status === "working").map(([a]) => a).join(", ") || "No active agent"} / ${r.stage}`,
+      badge(r.status), r.inputs.execution_mode, formatTime(r.created),
+      button("Open run", () => selectRun(r.id)),
+    ]),
+  ) : empty("Your control room is ready", "Create a factory run, or explore the safe fixture flow."));
+}
+async function selectRun(id, workspace = true) {
+  const selection = ++state.selectionEpoch;
+  while (state.polling) await new Promise(resolve => setTimeout(resolve, 10));
+  if (selection !== state.selectionEpoch) return;
+  state.run = {id}; state.events = []; state.cursor = 0;
+  state.questionKey = null; state.specKey = "";
+  localStorage.setItem("factoryRun", id);
+  await updateRun();
+  if (selection !== state.selectionEpoch) return;
+  if (workspace) setView("workspace");
+}
+async function updateRun() {
+  if (!state.run || state.polling) return;
+  state.polling = true;
+  const id = state.run.id;
+  try {
+    const data = await api(`/api/run?id=${encodeURIComponent(id)}&after=${state.cursor}`);
+    if (state.run?.id !== id) return;
+    state.run = data.run; state.requests = data.requests;
+    state.events.push(...data.events);
+    if (data.events.length) state.cursor = data.events.at(-1).seq;
+    if (state.events.length > 2000) state.events.splice(0, state.events.length - 2000);
+    renderWorkspace();
+  } finally { state.polling = false; }
+}
+
+function renderWorkspace() {
+  const r = state.run;
+  $("run-title").textContent = r.inputs.workload_name;
+  $("run-label").textContent = r.demo ? "DEMO RUN" : "FACTORY RUN";
+  $("run-subtitle").textContent = `${r.inputs.profile} / ${r.inputs.run_type} / ${r.inputs.execution_mode}`;
+  $("run-status").replaceChildren(badge(r.status));
+  $("stop").hidden = r.demo || ["interrupted", "disconnected", "failed"].includes(r.status);
+  const stages = [["inputs", "Inputs"], ["specification", "Specification"], ["generation", "Generation"], ["execution", "Execution"], ["results", "Results"]];
+  $("pipeline").replaceChildren(...stages.map(([id, title], index) => node("li", {
+    class: `pipeline-step ${r.stage === id ? "is-current" : ""}`, "aria-current": r.stage === id ? "step" : null,
+  }, node("span", {class: "step-number", "aria-hidden": "true"}, index + 1), node("span", {}, title))));
+  const pending = state.requests.filter(q => q.status === "pending" && q.kind !== "spec");
+  const waiting = new Set(pending.map(q => q.origin));
+  const activeStates = new Set(["starting", "queued", "working", "blocked", "waiting for child", "waiting for user", "needs input", "awaiting approval"]);
+  const terminal = ["finished", "failed", "interrupted", "disconnected"].includes(r.status);
+  const active = terminal ? [] : Object.entries(r.agents).filter(([name, a]) =>
+    waiting.has(name) || activeStates.has(String(a.status || "").replaceAll("_", " ")));
+  $("agent-section").hidden = !active.length;
+  $("agent-list").replaceChildren(...active.map(([name, a]) => node("article", {
+    class: "agent-card", "data-agent": name, title: `${name} / Last reported ${formatTime(a.updated)}`,
+  }, node("div", {class: "agent-identity"}, node("strong", {}, agentName(name)),
+    node("span", {class: "agent-model"}, a.model || "Model not reported")),
+  node("span", {class: "agent-state"}, waiting.has(name) ? "Waiting for you" : (a.status || "Unknown").replaceAll("_", " ")))));
+  $("question-section").hidden = !pending.length;
+  const qkey = pending.map(q => q.id).join(",");
+  if (qkey !== state.questionKey) {
+    state.questionKey = qkey;
+    $("questions").replaceChildren(...pending.map(questionCard));
+  }
+  const specs = state.requests.filter(q => q.kind === "spec");
+  const skey = specs.map(q => q.id + q.status).join(",") + JSON.stringify(r.approved_spec);
+  if (skey !== state.specKey) {
+    state.specKey = skey;
+    renderSpec(specs.at(-1));
+  }
+  const feedback = $("run-feedback");
+  feedback.hidden = !["failed", "disconnected", "interrupted"].includes(r.status);
+  const error = state.events.filter(e => e.kind === "runtime.error").at(-1);
+  feedback.textContent = r.status === "interrupted" ? "Agent session stopped. Remote work and schedules were not cancelled."
+    : error?.data.message || (r.status === "disconnected" ? "Agency disconnected. Work has not been restarted." : "The agent session failed. Check the Environment page before starting another run.");
+  const needsSpec = specs.at(-1)?.status === "pending";
+  $("run-calm").hidden = pending.length > 0 || needsSpec || !feedback.hidden;
+  $("run-calm").textContent = r.status === "finished" ? "Agent work finished."
+    : r.status === "idle" ? "Agent idle. No question is waiting for your answer."
+    : "No action needed. Questions and spec approval will appear here.";
+}
+
+function agentName(name) {
+  return /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(name) ? "Agent (name not reported)" : name;
+}
+
+function fieldControl(name, schema, value) {
+  const choices = schema.oneOf || (schema.enum || []).map(v => ({const: v, title: v}));
+  let control;
+  if (schema.type === "boolean") {
+    control = node("select", {name}, node("option", {value: "true"}, "Yes"), node("option", {value: "false"}, "No"));
+    control.value = String(value ?? false);
+  } else if (schema.type === "array") {
+    control = node("textarea", {name, rows: 2, placeholder: "One value per line"});
+    control.value = (value || []).join("\n");
+  } else if (choices.length) {
+    const listId = `suggestions-${crypto.randomUUID()}`;
+    control = node("input", {name, list: listId, value: value ?? "", placeholder: "Choose a suggestion or enter an answer"});
+    return node("label", {}, schema.title || name, control,
+      node("datalist", {id: listId}, choices.map(c => node("option", {value: c.const}, c.title))),
+      schema.description ? node("small", {}, schema.description) : null);
+  } else {
+    control = node("input", {name, type: ["integer", "number"].includes(schema.type) ? "number" : "text"});
+    if (value != null) control.value = value;
+  }
+  return node("label", {}, schema.title || name, control, schema.description ? node("small", {}, schema.description) : null);
+}
+
+function questionCard(q) {
+  const card = node("section", {class: "question-card", "data-request": q.id});
+  card.append(node("div", {class: "eyebrow"}, `INPUT REQUIRED / ${agentName(q.origin || "Agent")}`));
+  if (q.kind === "permission") {
+    card.append(node("h3", {}, q.data.toolCall?.title || "Tool permission requested"),
+      node("details", {}, node("summary", {}, "Requested action details"), node("pre", {}, JSON.stringify(q.data.toolCall || {}, null, 2))));
+    card.append(node("div", {class: "actions"}, (q.data.options || []).map(option =>
+      button(option.name, () => answer(q.id, {action: "accept", optionId: option.optionId}))),
+    button("Cancel permission", () => answer(q.id, {action: "cancel"}))));
+    return card;
+  }
+  card.append(node("h3", {}, q.data.message || "Clarification from the agent"));
+  const schema = q.data.requestedSchema || {properties: {answer: {type: "string"}}};
+  const form = node("form");
+  for (const [name, info] of Object.entries(schema.properties || {})) {
+    const control = fieldControl(name, info, info.default);
+    const input = control.querySelector("input,textarea,select");
+    input.required = (schema.required || []).includes(name);
+    form.append(control);
+  }
+  form.append(node("div", {class: "actions"}, node("button", {type: "submit", class: "primary"}, "Answer and continue"),
+    button("Decline", () => answer(q.id, {action: "decline"})),
+    button("Cancel question", () => answer(q.id, {action: "cancel"}))));
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    safe(async () => {
+      const content = {};
+      for (const [name, info] of Object.entries(schema.properties || {})) {
+        const value = new FormData(form).get(name);
+        content[name] = info.type === "boolean" ? value === "true"
+          : info.type === "array" ? String(value).split("\n").filter(Boolean)
+          : ["integer", "number"].includes(info.type) && value !== "" ? Number(value) : value;
+      }
+      await answer(q.id, {action: "accept", content});
+    });
+  });
+  card.append(form);
+  return card;
+}
+async function answer(id, result) {
+  if (state.submittedAnswers.has(id)) return;
+  state.submittedAnswers.add(id);
+  const scope = document.querySelector(`[data-request="${CSS.escape(id)}"]`);
+  const controls = [...(scope?.querySelectorAll("input,textarea,select,button") || [])].map(c => [c, c.disabled]);
+  controls.forEach(([c]) => { c.disabled = true; });
+  try {
+    await api("/api/answer", {id, result});
+    notice();
+    await updateRun();
+  } catch (error) {
+    state.submittedAnswers.delete(id);
+    controls.forEach(([c, disabled]) => { c.disabled = disabled; });
+    throw error;
+  }
+}
+
+function parseCSV(text) {
+  const rows = [], row = [];
+  let value = "", quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quoted) {
+      if (c === '"' && text[i + 1] === '"') { value += '"'; i++; }
+      else if (c === '"') quoted = false;
+      else value += c;
+    } else if (c === '"' && value === "") quoted = true;
+    else if (c === ",") { row.push(value); value = ""; }
+    else if (c === "\r" || c === "\n") {
+      if (c === "\r" && text[i + 1] === "\n") i++;
+      row.push(value); rows.push(row.splice(0)); value = "";
+    } else value += c;
+  }
+  if (quoted) throw new Error("Unclosed CSV quote");
+  if (value !== "" || row.length) { row.push(value); rows.push(row); }
+  return rows;
+}
+function renderSpec(q) {
+  const review = $("spec-review"), target = $("spec-body");
+  const previous = review.dataset.request;
+  review.hidden = !q;
+  if (!q) {
+    target.replaceChildren();
+    delete review.dataset.request;
+    return;
+  }
+  const d = q.data;
+  review.dataset.request = q.id;
+  if (q.status !== "pending") review.open = false;
+  else if (previous !== q.id) review.open = true;
+  const approved = state.run.approved_spec?.digest === d.digest;
+  const status = q.status === "pending" ? "awaiting_approval" : q.result?.action === "accept"
+    ? approved ? "approved" : "approval_required" : q.result?.action === "decline" ? "changes_requested" : "review_closed";
+  $("spec-revision").textContent = d.revision;
+  $("spec-state").replaceChildren(badge(status));
+  const repo = state.health?.repo;
+  const destination = repo && d.destination.toLowerCase().startsWith(repo.toLowerCase() + "\\")
+    ? d.destination.slice(repo.length + 1) : d.destination;
+  target.replaceChildren(node("p", {class: "spec-destination", title: d.destination}, "Save to ", node("span", {}, destination)));
+  try {
+    const rows = parseCSV(d.csv);
+    target.append(node("p", {class: "muted small"}, `${rows.length - 1} spec rows`),
+      table(["#", "Scenario", "Action", "Delay (s)", "Expected result", "Enabled", "Notes"], rows.slice(1), "spec-table"));
+  } catch (error) { target.append(node("p", {}, error.message)); }
+  if (d.summary) target.append(node("details", {class: "spec-assumptions"},
+    node("summary", {}, "Assumptions and timing"), node("p", {class: "message"}, d.summary)));
+  const raw = node("textarea", {readonly: true, class: "raw-spec", "aria-label": "Raw CSV"});
+  raw.value = d.csv;
+  target.append(node("div", {class: "spec-secondary"},
+    node("details", {}, node("summary", {}, "Raw CSV"), raw),
+    button("Download CSV", () => download(d.destination.split(/[\\/]/).at(-1), d.csv, "text/csv"))));
+  if (q.status === "pending") {
+    const feedback = node("textarea", {rows: 3, required: true, placeholder: "What should change?", "aria-label": "Spec corrections"});
+    const changes = node("form", {class: "spec-corrections"}, feedback,
+      node("button", {type: "submit", class: "quiet"}, "Send corrections"));
+    changes.onsubmit = event => {
+      event.preventDefault();
+      safe(async () => {
+        if (!feedback.value.trim()) throw new Error("Describe the corrections");
+        await answer(q.id, {action: "decline", feedback: feedback.value});
+      });
+    };
+    target.append(node("div", {class: "spec-actions"},
+      button("Approve this revision", () => answer(q.id, {action: "accept", digest: d.digest}), "primary"),
+      node("details", {class: "spec-change-control"}, node("summary", {}, "Request changes"), changes)));
+  } else if (status === "approval_required") {
+    target.append(node("p", {class: "fixture-banner"}, "This approval is no longer current. A fresh review is required before generation."));
+  }
+}
+
+function conditionalFields() {
+  const scheduled = ["schedule", "both"].includes($("execution-mode").value);
+  $("schedule-fields").hidden = !scheduled;
+  const frequency = $("frequency").value;
+  $("weekday-field").hidden = !scheduled || frequency !== "Weekly";
+  $("monthday-field").hidden = !scheduled || frequency !== "Monthly";
+  $("email-field").hidden = !$("email-enabled").checked;
+  for (const [name, required] of [["frequency", scheduled], ["time", scheduled],
+    ["day_of_week", scheduled && frequency === "Weekly"], ["day_of_month", scheduled && frequency === "Monthly"],
+    ["email_to", $("email-enabled").checked]]) {
+    $("run-form").elements[name].required = required;
+  }
+}
+function collectInputs() {
+  const form = new FormData($("run-form"));
+  const data = {};
+  for (const [key, val] of form) if (String(val).trim()) data[key] = val;
+  for (const key of ["iterations", "runs_per_trigger", "day_of_month"]) {
+    if (key in data) data[key] = Number(data[key]);
+  }
+  data.email_enabled = $("email-enabled").checked;
+  for (const key of ["parameter_overrides", "artifact_roots"]) data[key] = (data[key] || "").split("\n").map(v => v.trim()).filter(Boolean);
+  return data;
+}
+async function startFactory() {
+  if (state.starting) return;
+  const inputs = collectInputs(), snapshot = JSON.stringify(inputs);
+  const epoch = state.inputEpoch;
+  state.starting = true;
+  $("run-fields").disabled = true;
+  $("run-form").setAttribute("aria-busy", "true");
+  $("start-factory").textContent = "Starting...";
+  try {
+    if (state.startRequest?.snapshot !== snapshot) {
+      const review = await api("/api/review", inputs);
+      state.startRequest = {snapshot, review_id: review.review_id};
+    }
+    if (epoch !== state.inputEpoch) {
+      state.startRequest = null;
+      throw new Error("Inputs changed. Start again with the current values.");
+    }
+    let run;
+    try {
+      run = await api("/api/runs", {review_id: state.startRequest.review_id});
+    } catch (error) {
+      if (error.status) state.startRequest = null;
+      else throw new Error("Startup could not be confirmed. Check Runs before retrying. Unchanged inputs reuse the same start request.");
+      throw error;
+    }
+    localStorage.setItem("factoryRun", run.id);
+    notice();
+    await selectRun(run.id);
+    await refreshRuns();
+  } finally {
+    state.starting = false;
+    $("run-fields").disabled = false;
+    $("run-form").removeAttribute("aria-busy");
+    $("start-factory").textContent = "Start AI Factory";
+  }
+}
+async function loadProfiles() {
+  const data = await api("/api/profiles", {directory: $("profiles-dir").value});
+  $("profiles").replaceChildren(node("option", {value: ""}, "Select a DUT profile"),
+    ...data.profiles.map(p => node("option", {value: p}, p)));
+  if (!data.profiles.length) notice("No .ini profiles found in this directory.");
+}
+
+async function loadResults() {
+  const epoch = ++state.resultsEpoch;
+  const runId = $("result-run").value || state.run?.id;
+  if (!runId) return;
+  const {run} = await api(`/api/run?id=${encodeURIComponent(runId)}`);
+  if (epoch !== state.resultsEpoch) return;
+  $("result-run").value = runId;
+  if (run.demo) {
+    const metrics = await api("/api/metrics", {content: "Word launch,1240\nWord launch,1180\nSave document,340\n",
+      name: "FIXTURE METRICS - no DUT run"});
+    if (epoch !== state.resultsEpoch) return;
+    state.metrics = metrics;
+    renderMetrics();
+    $("metric-files").replaceChildren(node("p", {class: "fixture-banner"}, "Sample data only. No workload was executed."));
+    return;
+  }
+  const files = run.artifacts.filter(a => a.kind === "metrics");
+  $("metric-files").replaceChildren(...files.map(a => button(a.path.split(/[\\/]/).at(-1), () => loadMetricArtifact(runId, a.id))));
+  if (files.length) await loadMetricArtifact(runId, files[0].id, epoch);
+  else {
+    state.metrics = null; renderMetrics();
+    $("metric-source").textContent = "No correlated metrics file reported yet. Select a CSV manually, or wait for the execution agent to report the result.";
+  }
+}
+async function loadMetricArtifact(runId, artifactId, epoch = ++state.resultsEpoch) {
+  const metrics = await api("/api/metrics", {run_id: runId, artifact_id: artifactId});
+  if (epoch !== state.resultsEpoch) return;
+  state.metrics = metrics;
+  renderMetrics();
+}
+function renderMetrics() {
+  const data = state.metrics;
+  $("metric-chart").replaceChildren(); $("metrics-table").replaceChildren(); $("metrics-summary").replaceChildren(); $("metric-warnings").replaceChildren();
+  if (!data) return;
+  $("metric-source").textContent = `${data.source} / ${data.manual ? "Manually associated" : "Linked run artifact"} / Units: ms`;
+  $("metrics-summary").replaceChildren(...[
+    ["Valid metric rows", data.metrics.length], ["Unique names", new Set(data.metrics.map(m => m.metric)).size],
+    ["Skipped rows", data.warnings.length], ["Units", "ms"],
+  ].map(([label, count]) => node("div", {class: "stat"}, node("div", {class: "label"}, label), node("div", {class: "value"}, count))));
+  const filter = $("metric-search").value.toLowerCase();
+  const rows = data.metrics.filter(m => m.metric.toLowerCase().includes(filter));
+  const maximum = rows.reduce((maximum, m) => Math.max(maximum, m.duration), 1);
+  for (const m of rows.slice(0, 80)) {
+    const bar = node("div", {class: "bar"});
+    bar.style.width = `${Math.max(0.5, m.duration / maximum * 100)}%`;
+    $("metric-chart").append(node("div", {class: "chart-row"},
+      node("span", {class: "chart-name", title: m.metric}, `${m.metric} #${m.occurrence}`),
+      node("div", {class: "bar-track"}, bar), node("span", {class: "chart-value"}, m.duration.toLocaleString())));
+  }
+  if (rows.length > 80) $("metric-chart").append(node("small", {}, "Chart shows the first 80 matching rows; the table includes all rows."));
+  $("metrics-table").replaceChildren(table(["Source row", "Metric", "Occurrence", "Duration (ms)"], rows.map(m => [m.row, m.metric, m.occurrence, m.duration])));
+  $("metric-warnings").replaceChildren(...data.warnings.map(w => node("p", {class: "fixture-banner"}, w)));
+  if (!data.metrics.length) $("metric-warnings").prepend(node("p", {}, "No valid metrics. Missing or invalid values were not converted to zero."));
+}
+
+async function start() {
+  const fragment = new URLSearchParams(location.hash.slice(1));
+  const key = fragment.get("key");
+  if (key) {
+    await api("/api/auth", {key});
+    fragment.delete("key");
+    history.replaceState(null, "", location.pathname + (fragment.size ? "#" + fragment : ""));
+  }
+  const theme = localStorage.getItem("factoryTheme") || "dark";
+  applyTheme(theme);
+  document.querySelectorAll("[data-view]").forEach(b => b.addEventListener("click", () => setView(b.dataset.view)));
+  $("theme").onclick = () => {
+    const value = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+    applyTheme(value); localStorage.setItem("factoryTheme", value);
+  };
+  $("fixture").onclick = () => safe(async () => {
+    const run = await api("/api/demo", {}); await refreshRuns(); await selectRun(run.id);
+  });
+  $("run-filter").oninput = renderRuns;
+  for (const id of ["execution-mode", "frequency", "email-enabled"]) $(id).onchange = conditionalFields;
+  $("run-form").addEventListener("input", () => { state.inputEpoch++; state.startRequest = null; });
+  $("run-form").onsubmit = e => { e.preventDefault(); safe(startFactory); };
+  $("load-profiles").onclick = () => safe(loadProfiles);
+  $("stop").onclick = () => safe(async () => {
+    if (!confirm("Stop this agent session? Remote DUT work and scheduled tasks will NOT be cancelled.")) return;
+    const result = await api("/api/stop", {run_id: state.run.id}); notice(result.message); await updateRun();
+  });
+  $("reuse").onclick = () => {
+    const form = $("run-form");
+    form.reset();
+    for (const [key, value] of Object.entries(state.run.inputs)) {
+      if (!form.elements[key] || ["workload_name", "profile"].includes(key)) continue;
+      if (key === "email_enabled") form.elements[key].checked = value;
+      else form.elements[key].value = Array.isArray(value) ? value.join("\n") : value;
+    }
+    form.elements.workload_name.value = "";
+    state.inputEpoch++;
+    state.startRequest = null;
+    $("profiles").replaceChildren(node("option", {value: ""}, "Select a DUT profile"));
+    conditionalFields(); setView("new");
+    notice("Inputs copied. Choose a new unused workload name and explicitly select the DUT before starting.");
+  };
+  $("metrics-upload").onchange = () => safe(async () => {
+    const file = $("metrics-upload").files[0];
+    if (!file) return;
+    if (file.size > 8 * 1024 * 1024) throw new Error("CSV exceeds the 8 MiB preview limit");
+    const epoch = ++state.resultsEpoch;
+    const metrics = await api("/api/metrics", {content: await file.text(), name: file.name});
+    if (epoch !== state.resultsEpoch) return;
+    state.metrics = metrics;
+    renderMetrics();
+  });
+  $("metric-search").oninput = renderMetrics;
+  $("result-run").onchange = () => safe(loadResults);
+  $("pop-results").onclick = () => window.open(`/#view=results&run=${encodeURIComponent($("result-run").value || state.run?.id || "")}`, "_blank", "noopener");
+  conditionalFields();
+  await health(); await refreshRuns();
+  const selected = fragment.get("run") || localStorage.getItem("factoryRun");
+  if (selected && state.runs.some(r => r.id === selected)) await selectRun(selected, false);
+  setView(fragment.get("view") === "results" ? "results" : state.run ? "workspace" : "runs");
+  setInterval(() => safe(async () => { await updateRun(); }), 1200);
+  setInterval(() => safe(async () => { await health(); await refreshRuns(); }), 12000);
+}
+safe(start);

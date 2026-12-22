@@ -1,0 +1,156 @@
+# HOBL Factory Control Room
+
+A local browser dashboard for the repository's Windows factory:
+**specgen → human CSV approval → workloadgen → workload-execute**.
+It supervises Agency rather than implementing a second workload or submission engine.
+
+## Launch
+
+From the HOBL repository in PowerShell:
+
+```powershell
+.\utilities\open_source\scenario_automation\factory_ui\start.ps1
+```
+
+Requires Python 3.10+ and an authenticated `agency` executable on PATH. No Python
+packages, Node, frontend build, or database service are required. The launcher
+discovers the repository's embedded Python first, then `pyenv which python`.
+Use `-PythonExe <actual-python.exe>` for another installation.
+
+The host opens the browser and runs Agency as a hidden managed child, in this
+checkout, under the signed-in operator. Keep the host running. It is not
+installed as a SYSTEM Windows Service. On startup it checks ACP without sending
+a model prompt. **No factory work starts until Start AI Factory.**
+
+Try the complete question/draft/approval/results interaction without Agency:
+
+```powershell
+.\utilities\open_source\scenario_automation\factory_ui\start.ps1 -Demo
+```
+
+Fixture mode cannot start real runs. The **Explore demo** button is also
+available in normal mode. Demo data is labeled and never writes a finalized CSV,
+generates a workload, schedules tasks, sends mail, or contacts a DUT.
+
+Optional switches: `-Port`, `-DataDir`, `-NoBrowser`. Use the printed launch URL
+to connect another browser on this host. Do not share that URL: its fragment
+bootstraps an HttpOnly, SameSite session cookie. The host binds only to
+`127.0.0.1`; remote hosting and multiple operators are out of scope.
+
+## Workflow
+
+1. **New run:** enter workload name/definition, author, explicit DUT profile,
+   execution intent, measurement type and counts. Load profile basenames from
+   the verified directory; no DUT is selected automatically. Enter the definition
+   directly; there is no reference-file intake.
+2. **Start AI Factory:** one click validates and starts the selected operation,
+   without a second input-review screen. Schedule/email fields are conditional;
+   inactive values are omitted. Inputs are locked while startup is pending,
+   repeated clicks are suppressed, and an explicit retry of unchanged inputs
+   reuses the same start token. There is no automatic retry after an uncertain
+   acknowledgment. Advanced settings retain the existing orchestrator contract.
+3. **Live workspace:** follow the compact pipeline and reported active agents
+   and models. Pending clarification and permission questions appear when
+   needed; there is no log stream, inspector, technical tab set or general chat
+   composer. Polling preserves unfinished answers. Parent questions and
+   relayed child questions resume the same ACP request/session.
+4. **Specification:** inspect all seven columns and the original CSV, including
+   multiline literal text. Approve only the current revision/destination, or
+   request changes. The expandable table retains all seven columns; raw CSV and
+   download remain secondary controls. The corrections form opens on demand.
+   Approval is not execution permission. The bridge verifies
+   saved content before recording the spec or accepting a generation handoff;
+   execution handoff requires all four reported scenario files.
+5. **Results:** open separately or from the current run. Correlated
+   `*_PerfMetrics.csv` files, with the existing `perf_utc` fallback, load
+   automatically when reported. Manual CSV loading is labeled separately.
+   Metric names, original order, repeated occurrences and milliseconds are
+   preserved. Invalid/nonfinite/negative rows produce warnings, not zeros.
+
+One live Agency session is supported at a time. Stop it before another real run.
+The history list shows the most recent 200 runs; older records remain in SQLite.
+History and pending requests survive browser reload. Reusing inputs requires a
+new unused workload name, explicit target selection, and a new Start action.
+Host restart marks unfinished sessions disconnected and expires their questions:
+it **never** restarts a session or resubmits uncertain device work automatically.
+
+## Visible progress and retained diagnostics
+
+The run page deliberately shows only the current pipeline stage, reported active
+or waiting agents and models, pending questions, actionable session errors, and
+spec review. It does not show Logs, Tools, Artifacts or Device tabs, raw activity,
+usage dumps, session identifiers or a general message box. The theme control is
+an icon with an action tooltip. Results Analysis and Environment remain separate.
+
+Models are shown only when reported for that agent; an unavailable child model
+is not replaced with the parent's model. Agent names that have not been supplied
+are labeled as unreported. Foreground idle, process exit, scheduling and
+submission do not establish DUT success.
+
+The host still persists ACP messages/tool events, configuration, stage reports,
+file references, sourced device observations, and any ACP usage reports. These
+support history and correlated results without cluttering the workspace.
+Artifact access and event-export APIs remain authenticated even though they are
+no longer exposed as run-page tabs. Large log previews remain bounded to a
+labeled final 8 MiB; other text previews are limited to 8 MiB.
+
+Device observations remain agent-reported V2/HOBLweb evidence, not independent
+telemetry. ACP `used`/`size` describes context occupancy, not billing. This build
+rejects `--usage-output-file` together with `--acp`; the host does not use it,
+invent dollar costs, or convert tokens/credits into currency.
+
+**Stopping Agency, closing the browser, or stopping this host does not cancel
+remote plans, disable scheduled tasks, or stop DUT applications.** No remote
+cancel button is provided. Prepare mode does not authorize submission or
+scheduling. Target/scope/permission changes require a new input submission.
+
+The bridge is a reporting and handoff-validation protocol, not OS containment of
+an allow-all agent. Enterprise policy, native sign-in and UAC remain in force.
+No credentials are requested or profile contents displayed. Structured
+credential keys in event payloads are redacted; arbitrary tool text can still
+contain sensitive data, so review logs before exporting/sharing.
+
+## Local state and artifact access
+
+Run records, event history and decisions are in
+`%LOCALAPPDATA%\HOBL\factory-ui\factory.sqlite3`, unless `-DataDir` is supplied.
+Do not run two host instances against the same data directory.
+
+File previews require an artifact reported for that run, resolved inside the
+repository, UI data directory, or an explicitly approved additional artifact
+root. Add specific existing external results/log folders before starting.
+Paths are resolved before containment checks, including links. Do not approve a
+whole drive or home directory. Missing/external metrics can instead be selected
+manually through the browser.
+
+## Validation
+
+From the repository root:
+
+```powershell
+.\downloads\python_embed\python.exe -m unittest discover -s utilities\open_source\scenario_automation\factory_ui\tests -p test_*.py -v
+```
+
+Opt-in browser test, using a discovered Edge/Chromium executable and an isolated
+temporary browser profile (no third-party Python packages):
+
+```powershell
+.\downloads\python_embed\python.exe utilities\open_source\scenario_automation\factory_ui\tests\browser_smoke.py --browser "<actual browser executable>"
+```
+
+Opt-in actual Agency transport test:
+
+```powershell
+.\downloads\python_embed\python.exe utilities\open_source\scenario_automation\factory_ui\tests\runtime_probe.py
+# The following also spends normal model usage, but performs no factory/DUT work:
+.\downloads\python_embed\python.exe utilities\open_source\scenario_automation\factory_ui\tests\runtime_probe.py --prompt
+```
+
+The diagnostic automatically answers only its synthetic `diagnostic_reply`
+questions and rejects its synthetic CSV draft. It never approves or saves a spec.
+The normal dashboard never automatically answers questions or approvals.
+
+The browser smoke test redirects real-start requests to isolated fixture runs
+inside the test only. It checks direct start, duplicate clicks, lost
+acknowledgments, spec correction/approval, refresh, run isolation, both themes,
+and desktop/mobile layouts without launching Agency or contacting a DUT.

@@ -1,0 +1,89 @@
+"""Per-run stdio MCP bridge. All state belongs to the local UI host."""
+
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+TOOLS = [
+    ("stage", "Report a factory stage and agent status; never infer device success.", {
+        "stage": {"type": "string", "enum": ["specification", "generation", "execution", "results"]},
+        "agent": {"type": "string"},
+        "status": {"type": "string", "enum": ["working", "finished", "blocked", "failed"]},
+        "message": {"type": "string"},
+    }, ["stage", "agent", "status"]),
+    ("review_spec", "Present complete CSV for explicit human approval. Blocks until a decision; do not save until approved.", {
+        "csv": {"type": "string"}, "destination": {"type": "string"},
+        "revision": {"type": "string"}, "summary": {"type": "string"},
+    }, ["csv", "destination", "revision"]),
+    ("artifact", "Report an existing file for the UI. A finalized CSV must match the approved draft.", {
+        "path": {"type": "string"}, "kind": {"type": "string", "enum": [
+            "spec", "code", "testplan", "config", "log", "report", "metrics",
+        ]},
+    }, ["path", "kind"]),
+    ("device", "Publish observed device/plan progress with evidence; reported observations are not independently verified.", {
+        "profile": {"type": "string"}, "plan_id": {"type": ["integer", "string"]},
+        "status": {"type": "string"}, "scenario": {"type": "string"},
+        "cycle": {"type": "string"}, "iterations": {"type": "string"},
+        "source": {"type": "string"}, "results_dir": {"type": "string"},
+    }, ["profile", "status", "source"]),
+]
+
+
+def handle(obj):
+    method = obj.get("method")
+    if method == "initialize":
+        return {"protocolVersion": obj.get("params", {}).get("protocolVersion", "2024-11-05"),
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "hobl-factory-ui", "version": "0.1.0"}}
+    if method == "ping":
+        return {}
+    if method == "tools/list":
+        return {"tools": [
+            {"name": name, "description": desc, "inputSchema": {
+                "type": "object", "properties": props, "required": required,
+            }} for name, desc, props, required in TOOLS
+        ]}
+    if method == "tools/call":
+        params = obj.get("params", {})
+        body = json.dumps({
+            "run_id": os.environ["HOBL_FACTORY_RUN"],
+            "tool": params["name"], "arguments": params.get("arguments", {}),
+        }).encode("utf-8")
+        request = urllib.request.Request(
+            os.environ["HOBL_FACTORY_URL"] + "/api/bridge", data=body,
+            headers={"Authorization": "Bearer " + os.environ["HOBL_FACTORY_TOKEN"],
+                     "Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=7 * 24 * 3600) as response:
+                result = response.read().decode("utf-8")
+            return {"content": [{"type": "text", "text": result}]}
+        except urllib.error.HTTPError as error:
+            return {"isError": True, "content": [{"type": "text", "text": error.read().decode("utf-8", errors="replace")}]}
+        except (urllib.error.URLError, OSError) as error:
+            return {"isError": True, "content": [{"type": "text", "text": str(error)}]}
+    raise ValueError("Unsupported MCP method")
+
+
+def main():
+    for line in sys.stdin:
+        obj = {}
+        try:
+            obj = json.loads(line)
+            if not isinstance(obj, dict):
+                raise ValueError("JSON-RPC request must be an object")
+            if "id" not in obj:
+                continue
+            result = handle(obj)
+            response = {"jsonrpc": "2.0", "id": obj["id"], "result": result}
+        except (ValueError, KeyError, TypeError) as error:
+            response = {"jsonrpc": "2.0", "id": obj.get("id") if isinstance(obj, dict) else None, "error": {
+                "code": -32602, "message": str(error),
+            }}
+        print(json.dumps(response), flush=True)
+
+
+if __name__ == "__main__":
+    main()

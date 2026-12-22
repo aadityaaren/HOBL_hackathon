@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HOBL Factory Control Room</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="#runs"><span class="brand-mark">H</span><span>HOBL<span class="brand-sub">FACTORY CONTROL ROOM</span></span></a>
+    <div class="section-label">WORKSPACE</div>
+    <nav aria-label="Main navigation">
+      <button data-view="runs" class="nav-item active"><span>&#9638;</span> Runs <span id="run-count" class="count">0</span></button>
+      <button data-view="new" class="nav-item"><span>+</span> New run</button>
+      <button data-view="results" class="nav-item"><span>&#9645;</span> Results analysis</button>
+      <button data-view="settings" class="nav-item"><span>&#9881;</span> Environment</button>
+    </nav>
+    <div class="sidebar-bottom">
+      <div class="local-badge"><span class="dot"></span> LOCAL WORKSPACE</div>
+    </div>
+  </aside>
+  <div class="shell">
+    <header class="topbar">
+      <div class="header-location"><span class="header-label">Factory</span><span class="header-divider" aria-hidden="true"></span><span id="breadcrumb">Runs</span></div>
+      <div class="top-actions">
+        <span id="connection" class="connection-status">Connecting</span>
+        <button id="fixture" class="quiet demo-button">Explore demo</button>
+        <button id="theme" class="icon-button" aria-label="Switch to light theme" title="Switch to light theme">
+          <svg class="theme-sun" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"></path></svg>
+          <svg class="theme-moon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M20.5 14A8.5 8.5 0 0 1 10 3.5 8.5 8.5 0 1 0 20.5 14Z"></path></svg>
+        </button>
+      </div>
+    </header>
+    <div id="notice" role="status" aria-live="polite" hidden></div>
+    <main>
+      <section id="view-runs" class="view">
+        <div class="page-heading"><div><div class="eyebrow">OVERVIEW</div><h1>Your factory runs</h1><p>Create, follow, and review the work of your agents.</p></div><button data-view="new" class="primary">+ New factory run</button></div>
+        <div id="overview" class="stats"></div>
+        <div class="panel"><div class="panel-title"><h2>Run history</h2><input id="run-filter" type="search" placeholder="Filter by workload, profile or status" aria-label="Filter runs"></div><div id="runs-list"></div></div>
+      </section>
+
+      <section id="view-new" class="view" hidden>
+        <div class="page-heading"><div><div class="eyebrow">NEW RUN</div><h1>Define the work. Follow every step.</h1><p>Start your factory. Questions and spec approval stay here.</p></div></div>
+        <form id="run-form">
+          <fieldset id="run-fields" class="form-fields">
+          <div class="form-layout">
+            <div class="form-sections">
+              <section class="panel form-panel"><div class="section-number">01</div><h2>Workload</h2><p class="muted">Describe outcomes and order. The agents resolve implementation details.</p>
+                <div class="grid two">
+                  <label>Workload name<input name="workload_name" required pattern="[a-z][a-z0-9_]*" placeholder="e.g. productivity_review" autocomplete="off"><small>Unused lowercase scenario identifier.</small></label>
+                  <label>Scenario author<input name="scenario_author" required placeholder="Author name"></label>
+                </div>
+                <label>Workload definition<textarea name="workload_definition" rows="8" required placeholder="Describe the applications, ordered activities, files, literal content, waits and desired ending state."></textarea></label>
+              </section>
+              <section class="panel form-panel"><div class="section-number">02</div><h2>Target and execution</h2>
+                <div class="grid two">
+                  <label>Platform<select name="platform"><option>Windows</option></select><small>Current end-to-end factory supports Windows.</small></label>
+                  <label>Profiles directory<input name="profiles_dir" id="profiles-dir" required placeholder="Select the verified profile directory"></label>
+                </div>
+                <div class="grid two">
+                  <label>DUT profile<div class="inline"><select name="profile" id="profiles" required><option value="">Select a DUT profile</option></select><button type="button" id="load-profiles" class="quiet">Load</button></div><small>No DUT is selected automatically.</small></label>
+                  <label>Execution mode<select name="execution_mode" id="execution-mode"><option value="prepare">Prepare files only</option><option value="run_now">Run now</option><option value="schedule">Schedule only</option><option value="both">Schedule and run now</option></select></label>
+                  <label>Run type<select name="run_type" required><option value="">Select measurement intent</option><option value="Perf">Perf</option><option value="Power">Power</option></select></label>
+                  <label>Iterations<input name="iterations" type="number" min="1" step="1" value="1" required><small>Iterations of the workload row.</small></label>
+                  <label>Runs per trigger<input name="runs_per_trigger" type="number" min="1" step="1" value="1" required><small>Sequential whole-plan cycles, not spaced times.</small></label>
+                </div>
+                <div id="schedule-fields" class="subpanel" hidden><h3>Schedule</h3><div class="grid two">
+                  <label>Frequency<select name="frequency" id="frequency"><option value="">Select frequency</option><option>Daily</option><option>Weekly</option><option>Monthly</option></select></label>
+                  <label>Time<input name="time" type="time"><small>Scheduling host's local time; verify it in the execution preflight.</small></label>
+                  <label id="weekday-field" hidden>Weekday<select name="day_of_week"><option value="">Select weekday</option><option>Monday</option><option>Tuesday</option><option>Wednesday</option><option>Thursday</option><option>Friday</option><option>Saturday</option><option>Sunday</option></select></label>
+                  <label id="monthday-field" hidden>Day of month<input name="day_of_month" type="number" min="1" max="28" step="1"></label>
+                </div></div>
+                <label class="check"><input name="email_enabled" id="email-enabled" type="checkbox"> Enable report email</label>
+                <label id="email-field" hidden>Recipients<input name="email_to" placeholder="address@example.com; another@example.com"><small>Requires the existing Outlook helper and an interactive host session.</small></label>
+              </section>
+              <details class="panel form-panel"><summary>Advanced execution inputs <span class="muted">Optional; inherit existing configuration</span></summary>
+                <div class="grid two">
+                  <label>Tools override<input name="tools" placeholder="Leave blank to inherit"></label>
+                  <label>Testplan name<input name="testplan_name" placeholder="Derived by execution agent"></label>
+                  <label>Reference testplan<input name="testplan_template" placeholder="Optional existing path"></label>
+                  <label>Existing configuration<input name="config_path" placeholder="Otherwise create a workload-scoped config"></label>
+                  <label>Task name<input name="task_name" placeholder="Otherwise derive an isolated name"></label>
+                  <label>HOBLweb URL<input name="hoblweb_base_url" type="url" placeholder="Inherit verified host configuration"></label>
+                </div>
+                <label>Parameter overrides<textarea name="parameter_overrides" rows="3" placeholder="section:key=value&#10;One nonsecret override per line"></textarea></label>
+                <label>Additional artifact / results roots<textarea name="artifact_roots" rows="2" placeholder="One existing folder per line"></textarea><small>Approve specific external log/results folders here. Repository and UI data folders are already permitted for previews.</small></label>
+              </details>
+              <details class="panel form-panel"><summary>Runtime settings</summary><div class="grid two">
+                <label>Permissions<select name="permission_mode"><option value="allow-all">Allow all tools for this session</option><option value="manual">Ask through the UI</option></select><small>Does not approve CSVs or change execution intent.</small></label>
+                <label>Model override<input name="model" placeholder="Inherit Agency model"><small>Validated against the actual session. Child agents retain their own runtime settings.</small></label>
+              </div></details>
+            </div>
+            <aside class="panel form-aside"><div class="eyebrow">YOUR PIPELINE</div><h3>From intent to evidence</h3><ol class="steps"><li>Define and clarify</li><li>Review the CSV spec</li><li>Generate the workload</li><li>Prepare, schedule or run</li><li>Inspect the results</li></ol><p>The CSV still requires your approval before generation.</p><div id="new-environment" class="muted"></div><button id="start-factory" class="primary full" type="submit">Start AI Factory</button></aside>
+          </div>
+          </fieldset>
+        </form>
+      </section>
+
+      <section id="view-workspace" class="view" hidden>
+        <div class="page-heading run-heading"><div><div class="eyebrow" id="run-label">FACTORY RUN</div><h1 id="run-title">Factory run</h1><p id="run-subtitle"></p></div><div class="run-controls"><span id="run-status"></span><button id="reuse" class="quiet">Reuse inputs</button><button id="stop" class="quiet" title="Stop Agency only; remote work and schedules are not cancelled">Stop session</button></div></div>
+        <nav class="run-pipeline panel" aria-label="Factory progress"><ol id="pipeline"></ol></nav>
+        <div id="run-feedback" class="run-feedback" role="status" hidden></div>
+        <section id="agent-section" class="active-agents" aria-label="Active agents" hidden><h2>Active agents</h2><div id="agent-list" class="agents-grid"></div></section>
+        <div class="run-content">
+          <section id="question-section" class="run-attention" hidden><h2>Needs your input</h2><div id="questions"></div></section>
+          <details id="spec-review" class="panel spec-review" hidden>
+            <summary><span class="spec-heading">Specification <span id="spec-revision" class="muted"></span></span><span id="spec-state"></span></summary>
+            <div id="spec-body"></div>
+          </details>
+          <div id="run-calm" class="run-calm"></div>
+        </div>
+      </section>
+
+      <section id="view-results" class="view" hidden>
+        <div class="page-heading"><div><div class="eyebrow">RESULTS ANALYSIS</div><h1>Performance, with its source.</h1><p>Inspect a run's original metric durations. Repeated metrics remain distinct.</p></div><button id="pop-results" class="quiet">Open separate window</button></div>
+        <div class="panel"><div class="grid two"><label>Factory run<select id="result-run"><option value="">Select a run</option></select></label><label>Or load a CSV manually<input id="metrics-upload" type="file" accept=".csv"></label></div><div id="metric-files"></div><p id="metric-source" class="muted">No metrics selected.</p></div>
+        <div id="metrics-summary" class="stats"></div>
+        <div class="panel"><div class="panel-title"><h2>Metric durations <span class="muted">(ms)</span></h2><input id="metric-search" type="search" placeholder="Filter metrics"></div><div id="metric-chart" class="chart"></div><div id="metrics-table"></div><div id="metric-warnings"></div></div>
+      </section>
+
+      <section id="view-settings" class="view" hidden>
+        <div class="page-heading"><div><div class="eyebrow">ENVIRONMENT</div><h1>Know what is connected.</h1><p>This UI runs as your signed-in user, not as a headless DUT session.</p></div></div>
+        <div class="panel" id="environment"></div>
+        <div class="panel"><h2>Operational boundaries</h2><p>Allow-all controls tool permissions only. Spec approval and explicit execution intent are preserved. Native sign-in or UAC prompts stay with the operating system.</p><p>Stopping an agent or closing this dashboard does not cancel a remote plan, disable a schedule, or close DUT applications. Device observations are labeled with their source. Currency cost is not fabricated from token counts or AI credits.</p></div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

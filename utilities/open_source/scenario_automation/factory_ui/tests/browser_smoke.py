@@ -1,0 +1,320 @@
+"""Opt-in Edge/Chromium fixture smoke test; no third-party Python packages."""
+
+import argparse
+import base64
+import json
+import os
+from pathlib import Path
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+from urllib.parse import urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from server import Factory, build_server
+
+
+class DevTools:
+    def __init__(self, url):
+        parsed = urlparse(url)
+        self.socket = socket.create_connection((parsed.hostname, parsed.port), timeout=30)
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.socket.sendall((
+            f"GET {parsed.path} HTTP/1.1\r\nHost: {parsed.netloc}\r\n"
+            f"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode())
+        self.reader = self.socket.makefile("rb")
+        if b" 101 " not in self.reader.readline():
+            raise RuntimeError("Browser refused DevTools connection")
+        while self.reader.readline().strip():
+            pass
+        self.sequence = 0
+        self.errors = []
+
+    def call(self, method, params=None):
+        self.sequence += 1
+        payload = json.dumps({"id": self.sequence, "method": method, "params": params or {}}).encode()
+        mask = os.urandom(4)
+        n = len(payload)
+        header = bytes([0x81, 0x80 | n]) if n < 126 else (
+            bytes([0x81, 0xfe]) + struct.pack("!H", n) if n < 65536
+            else bytes([0x81, 0xff]) + struct.pack("!Q", n)
+        )
+        self.socket.sendall(header + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+        chunks = bytearray()
+        while True:
+            frame = self.reader.read(2)
+            if len(frame) != 2:
+                raise RuntimeError("Browser DevTools disconnected")
+            opcode, n = frame[0] & 15, frame[1] & 127
+            if n == 126:
+                n = struct.unpack("!H", self.reader.read(2))[0]
+            elif n == 127:
+                n = struct.unpack("!Q", self.reader.read(8))[0]
+            body = self.reader.read(n)
+            if opcode == 8:
+                raise RuntimeError("Browser closed")
+            if opcode not in {0, 1}:
+                continue
+            chunks.extend(body)
+            if not frame[0] & 128:
+                continue
+            message = json.loads(chunks)
+            chunks.clear()
+            if message.get("method") == "Runtime.exceptionThrown":
+                self.errors.append(message["params"])
+            if message.get("id") == self.sequence:
+                if "error" in message:
+                    raise RuntimeError(str(message["error"]))
+                return message.get("result", {})
+
+    def evaluate(self, expression):
+        result = self.call("Runtime.evaluate", {"expression": expression, "awaitPromise": True, "returnByValue": True})
+        if "exceptionDetails" in result:
+            raise AssertionError(str(result["exceptionDetails"]))
+        return result.get("result", {}).get("value")
+
+    def close(self):
+        self.reader.close()
+        self.socket.close()
+
+
+CHECK = r'''
+(async () => {
+  const until = async (test, message) => {
+    for (let i=0; i<120; i++) {
+      if (test()) return;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    throw new Error(message);
+  };
+  const check = (condition, message) => { if (!condition) throw new Error(message); };
+  await until(() => window.document.querySelector("#connection")?.textContent.includes("Fixture"), "Host not ready");
+  check(!location.hash.includes("key="), "Launch key was not removed");
+  check(!document.querySelector("#attachments, #input-review"), "Removed new-run controls remain");
+  check(!document.querySelector("[data-tab], #activity, #inspector, #reply-form, #tab-device, #tab-tools, #tab-logs, #tab-artifacts"), "Technical workspace remains");
+  const theme = document.documentElement.dataset.theme;
+  document.getElementById("theme").click();
+  check(document.documentElement.dataset.theme !== theme, "Theme did not change");
+  check(!document.getElementById("theme").textContent.trim(), "Theme toggle has permanent text");
+  check(document.getElementById("theme").title === document.getElementById("theme").getAttribute("aria-label"), "Theme tooltip or accessible name missing");
+  document.querySelector('[data-view="new"]').click();
+  const form = document.getElementById("run-form");
+  for (const [k,v] of Object.entries({
+    workload_name:"browser_smoke", scenario_author:"Fixture author",
+    workload_definition:"Read the prepared document.", profile:"fixture",
+    run_type:"Perf", profiles_dir:PROFILE,
+  })) {
+    if (k === "profile") form.elements[k].append(new Option(v,v));
+    form.elements[k].value = v;
+  }
+  form.elements.execution_mode.value = "schedule";
+  conditionalFields();
+  check(!document.getElementById("schedule-fields").hidden, "Schedule fields missing");
+  form.elements.frequency.value="Monthly"; conditionalFields();
+  check(!document.getElementById("monthday-field").hidden, "Monthly field missing");
+  form.elements.execution_mode.value = "prepare"; conditionalFields();
+  const originalApi = api, launches = [], created = new Map();
+  let loseAcknowledgment = true, normalized;
+  api = async (path, body) => {
+    if (path === "/api/runs" && body !== undefined) {
+      launches.push(body.review_id);
+      await new Promise(resolve => setTimeout(resolve, 100));
+      if (!created.has(body.review_id)) created.set(body.review_id, await originalApi("/api/demo", {}));
+      if (loseAcknowledgment) {
+        loseAcknowledgment = false;
+        throw new TypeError("Synthetic lost acknowledgment");
+      }
+      return created.get(body.review_id);
+    }
+    const result = await originalApi(path, body);
+    if (path === "/api/review") normalized = result.inputs;
+    return result;
+  };
+  try {
+    form.elements.iterations.value = 0;
+    let invalid = false;
+    try { await startFactory(); } catch (_) { invalid = true; }
+    check(invalid && launches.length === 0, "Invalid input launched a run");
+    check(!document.getElementById("run-fields").disabled, "Invalid input left the form locked");
+    form.elements.iterations.value = 1;
+    document.getElementById("start-factory").click();
+    document.getElementById("start-factory").click();
+    check(document.getElementById("run-fields").disabled, "Submitted inputs are editable during startup");
+    await until(() => !state.starting, "Start request did not settle");
+    check(launches.length === 1 && created.size === 1, "Duplicate click started twice");
+    check(document.getElementById("notice").textContent.includes("could not be confirmed"), "Uncertain start acknowledgment was not explained");
+    await new Promise(resolve => setTimeout(resolve, 300));
+    check(launches.length === 1, "Uncertain start automatically retried");
+    document.getElementById("start-factory").click();
+    await until(() => !state.starting && state.run?.demo, "Direct start did not open a run");
+    check(launches.length === 2 && launches[0] === launches[1] && created.size === 1, "Explicit retry lost the idempotent start token");
+    check(!("frequency" in normalized) && !("day_of_month" in normalized), "Inactive scheduling was forwarded");
+  } finally { api = originalApi; }
+  await until(() => state.run?.demo && document.querySelector("#questions input"), "Fixture form missing");
+  check(document.querySelectorAll(".agent-card").length >= 2, "Active agents are missing");
+  check(document.querySelector('[data-agent="specgen"]').textContent.includes("Fixture only"), "Reported child model missing");
+  const childModel = state.run.agents.specgen.model;
+  delete state.run.agents.specgen.model;
+  renderWorkspace();
+  check(document.querySelector('[data-agent="specgen"]').textContent.includes("Model not reported"), "Unknown child model was guessed");
+  state.run.agents.specgen.model = childModel;
+  renderWorkspace();
+  const input = document.querySelector("#questions input");
+  input.value = 45;
+  await new Promise(resolve=>setTimeout(resolve,1600));
+  check(document.querySelector("#questions input").value === "45", "Polling erased unfinished answer");
+  document.querySelector("#questions form").requestSubmit();
+  await until(() => state.requests.some(q=>q.kind==="spec" && q.status==="pending"), "Draft missing");
+  check(document.getElementById("spec-review").open, "Pending spec review did not open");
+  check(document.querySelector("#spec-body table").rows.length === 2, "Full CSV table missing");
+  check(document.querySelectorAll("#spec-body th").length === 7, "CSV columns missing");
+  check(document.querySelector(".raw-spec").value.includes("Wait 45 seconds"), "Draft data mismatch");
+  check(document.getElementById("question-section").hidden, "Spec review duplicated as a question");
+  const initialDraft = state.requests.filter(q=>q.kind==="spec").at(-1);
+  document.querySelector(".spec-change-control").open = true;
+  document.querySelector(".spec-corrections textarea").value = "Keep the exact literal data; clarify the timing.";
+  await new Promise(resolve=>setTimeout(resolve,1600));
+  check(document.querySelector(".spec-corrections textarea").value.includes("exact literal data"), "Polling erased spec corrections");
+  document.querySelector(".spec-corrections").requestSubmit();
+  await until(()=>state.requests.filter(q=>q.kind==="spec").at(-1)?.id!==initialDraft.id,"Revised draft missing");
+  check(!state.run.approved_spec,"Corrections silently approved a draft");
+  check(document.getElementById("spec-review").open,"Revised draft did not reopen for review");
+  const approve = [...document.querySelectorAll("#spec-body button")].find(b=>b.textContent==="Approve this revision");
+  approve.click(); approve.click();
+  await until(()=>state.run.status==="finished","Fixture approval failed");
+  check(!document.getElementById("spec-review").open,"Approved spec did not collapse");
+  check(document.getElementById("agent-section").hidden,"Finished agents still shown as active");
+  const savedRun = state.run;
+  state.run = {...savedRun,status:"disconnected"};
+  renderWorkspace();
+  check(!document.getElementById("run-feedback").hidden,"Disconnected session was hidden with the logs");
+  state.run = savedRun; renderWorkspace();
+  setView("results");
+  await until(()=>document.querySelectorAll("#metrics-table tbody tr").length===3,"Results missing");
+  check(state.metrics.metrics[1].occurrence===2,"Repeated metrics collapsed");
+  state.metrics = await api("/api/metrics",{content:'<img src=x onerror=alert(1)>,12\nbad,NaN\n',name:"manual.csv"});
+  renderMetrics();
+  check(!document.querySelector("#metrics-table img"),"Metric text became HTML");
+  check(document.getElementById("metric-warnings").textContent.includes("Row 2"),"Warnings missing");
+  const parsed = parseCSV('a,b\r\n1,"x,\r\n ""q"""\r\n');
+  check(parsed[1][1]==='x,\r\n "q"',"Browser CSV parser changed literal content");
+  check(document.getElementById("stop").hidden,"Fixture exposed real stop action");
+  const pendingRun = await api("/api/demo",{});
+  await selectRun(pendingRun.id);
+  check(document.querySelector("#questions input"),"Pending run question missing");
+  const completedRun = state.runs.find(r=>r.id!==pendingRun.id && r.demo);
+  await selectRun(completedRun.id);
+  check(!document.querySelector("#questions input"),"Another run's pending question leaked into this run");
+  check(document.getElementById("notice").hidden,"Unexpected UI error: "+document.getElementById("notice").textContent);
+  return {run:state.run.id,questions:"passed",csv:"passed",results:"passed",direct_start:"passed",declutter:"passed",theme:"passed"};
+})()
+'''
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--browser", type=Path, required=True, help="Discovered Edge or Chromium executable")
+    parser.add_argument("--screenshots", type=Path, help="Optional directory for local fixture screenshots")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="hobl-factory-browser-") as directory:
+        root = Path(directory)
+        repo = Path(__file__).resolve().parents[5]
+        app = Factory(repo, root / "data", demo_only=True)
+        app.probe()
+        server = build_server(app)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        process, devtools = None, None
+        try:
+            profile = root / "browser-profile"
+            with (root / "browser.log").open("w") as log:
+                process = subprocess.Popen([
+                    str(args.browser), "--headless", "--disable-gpu", "--no-first-run",
+                    "--remote-debugging-port=0", "--user-data-dir=" + str(profile),
+                    app.url + "/#key=" + server.bootstrap,
+                ], stdout=log, stderr=log)
+                marker = profile / "DevToolsActivePort"
+                for _ in range(150):
+                    if marker.is_file():
+                        break
+                    time.sleep(0.1)
+                port = int(marker.read_text().splitlines()[0])
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/json") as response:
+                    targets = json.load(response)
+                page = next(t for t in targets if t["type"] == "page")
+                devtools = DevTools(page["webSocketDebuggerUrl"])
+                devtools.call("Runtime.enable")
+                for _ in range(150):
+                    try:
+                        if devtools.evaluate("document.readyState === 'complete' && typeof state !== 'undefined'"):
+                            break
+                    except RuntimeError as error:
+                        if "context" not in str(error).lower():
+                            raise
+                    time.sleep(0.1)
+                result = devtools.evaluate(CHECK.replace("PROFILE", json.dumps(str(root))))
+                print(json.dumps(result, indent=2))
+                devtools.call("Page.reload")
+                time.sleep(2)
+                restored = devtools.evaluate("({run:state.run?.id,count:state.runs.length,pending:state.requests.filter(q=>q.status==='pending').length})")
+                if restored["run"] != result["run"] or restored["pending"]:
+                    raise AssertionError("Browser refresh lost run history or replayed a question")
+                if devtools.errors:
+                    raise AssertionError(str(devtools.errors))
+                print("Browser refresh/history: passed. JavaScript exceptions: 0.")
+                devtools.evaluate("""(async()=>{
+                  const run=await api('/api/demo',{});
+                  await selectRun(run.id);
+                  const q=state.requests.find(q=>q.status==='pending');
+                  await answer(q.id,{action:'accept',content:{dwell_seconds:45}});
+                })()""")
+                for theme in ("dark", "light"):
+                    devtools.evaluate(f"applyTheme({json.dumps(theme)})")
+                    for label, width, height in (("desktop", 1440, 1100), ("mobile", 390, 844)):
+                        devtools.call("Emulation.setDeviceMetricsOverride", {
+                            "width": width, "height": height, "deviceScaleFactor": 1, "mobile": False,
+                        })
+                        time.sleep(0.2)
+                        layout = devtools.evaluate("""({
+                          overflow:document.documentElement.scrollWidth>innerWidth,
+                          pipeline:document.querySelector('.run-pipeline').getBoundingClientRect().height>0,
+                          agents:document.querySelectorAll('.agent-card').length,
+                          headerFits:document.querySelector('.top-actions').getBoundingClientRect().right<=innerWidth
+                        })""")
+                        if layout["overflow"] or not layout["pipeline"] or not layout["headerFits"] or not layout["agents"]:
+                            raise AssertionError(f"{theme}/{label}: {layout}")
+                        if args.screenshots:
+                            args.screenshots.mkdir(parents=True, exist_ok=True)
+                            image = devtools.call("Page.captureScreenshot", {"format": "png", "captureBeyondViewport": False})
+                            (args.screenshots / f"{label}-{theme}.png").write_bytes(base64.b64decode(image["data"]))
+                print("Desktop/mobile, light/dark: passed. Pipeline visible; no page overflow.")
+        finally:
+            if devtools:
+                try:
+                    devtools.call("Browser.close")
+                except (OSError, RuntimeError):
+                    pass
+                devtools.close()
+            if process:
+                try:
+                    process.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    process.wait(timeout=30)
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            app.close()
+            app.store.close()
+
+
+if __name__ == "__main__":
+    main()
