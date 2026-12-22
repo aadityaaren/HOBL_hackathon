@@ -212,7 +212,9 @@ Removing `-WhatIf` requires Administrator privileges and registers the task.
 
 `RunsPerDay` is the historical name for **whole-plan cycles per trigger**, even
 on Weekly/Monthly schedules; it does not distribute runs across a day.
-`global:iterations` independently controls repetitions of each workload row.
+`global:iterations` independently controls repetitions within one core invocation
+of each workload row. The dashboard row's separate `Iterations` field stays
+`"1"`; setting both counts to N would execute N x N attempts.
 
 Immediate submission is a separate authorized operation:
 
@@ -259,8 +261,9 @@ Parser rules:
   space-separated `Parameters` string (this is what HOBLweb stores per row).
   Quoted values (`global:tools="a b c"`) are preserved verbatim and
   re-quoted on output if the value contains whitespace.
-- `global:iterations=<N>` is also lifted out into the row's separate
-  `Iterations` field (HOBLweb stores it both there and inside `Parameters`).
+- `global:iterations=<N>` remains in `Parameters` and must be a positive integer.
+  The row's separate dashboard `Iterations` stays `"1"` so the core executes N
+  iterations in one invocation/ScenarioID, rather than N x N attempts.
 - The `studyType` for the HOBLweb plan body is inferred from the first
   workload row's `global:run_type` (the convention is that bracket rows use
   `Misc` and workload rows use `Power` / `Performance` / etc.). Override
@@ -286,7 +289,7 @@ against a known-working stored plan on this server. Each row is:
 | `Enabled`    | string | Literal `"1"`. **Must be a string, not a bool** — HOBLweb's runner does `Enabled === "1"`; rows submitted as `true` are stored with `Enabled: null` and silently skipped, leaving only the auto-injected prep row visible. |
 | `Scenario`   | string | Scenario name from `-s`. |
 | `Parameters` | string | Single space-separated `key=value` string; values containing whitespace are double-quoted. |
-| `Iterations` | string | Lifted from `global:iterations` if present, else `"1"`. |
+| `Iterations` | string | Always `"1"`; core repetitions are controlled only by `global:iterations` in `Parameters`. |
 | `Expand`     | array  | Empty `[]` (study-vars row IDs — not used by testplan flow). |
 | `Expansions` | null   | HOBLweb populates this server-side. |
 | `Meta`       | object | Empty `{}` on rows 1..N. On row 0, see below. |
@@ -346,6 +349,166 @@ changes.
 | `jobs[].enabled`    | required | Set `false` to pause without removing. |
 | `jobs[].planName`   | optional | Override the auto-derived plan name (default: testplan filename without extension). |
 | `jobs[].studyType`  | optional | Override the auto-derived `studyType` (default: first non-`Misc` `global:run_type` value found in the testplan). |
+| `jobs[].analysis.enabled` | `false` (absent) | Opt in to Excel/PowerPoint analysis after monitoring, only for individual workload rows with more than 5 iterations. |
+| `jobs[].analysis.pythonPath` | required when enabled and eligible | Absolute real Python executable in a dedicated analysis environment, accessible to the scheduled task identity. |
+| `jobs[].analysis.powerCalculationScript` | required for power data | Absolute path to the user-approved script exposing `calculate_power(csv_file, device_name)`. |
+| `jobs[].analysis.deviceName` | verified run `dut_type` | Device family accepted by the supplied calculation script; never inferred from an arbitrary profile name. |
+
+## Repeated-workload dataanalysis
+
+The [dataanalysis agent](../../../../.github/agents/dataanalysis.agent.md) and
+unattended runner use the same [analysis helper](tools/analyze_workload.py).
+Existing jobs are unchanged unless `jobs[].analysis.enabled` is `true`.
+The execution agent sets this on new eligible job configs; it does not edit
+existing tasks or schedules. Schedule registration preserves these job fields.
+
+Enable analysis on a job only when its workload has more than **5 iterations in
+one row** (the `global:iterations` parameter, not dashboard `Iterations`) and
+actually collects `power_light` or `perf_utc` data. Six one-iteration
+plan cycles do not qualify. Keep `monitor.enabled=true`: after monitoring, the
+runner analyzes each terminal owned plan/ScenarioID separately. Active plans,
+missing/ambiguous `RunDir` metadata, inaccessible results, or incomplete/retried
+iteration mapping are reported explicitly, never replaced with the newest N runs.
+If monitoring times out, analysis remains deferred; do not resubmit to recover it.
+No AI session or interactive Office installation is needed for unattended reports.
+
+Install [requirements-analysis.txt](tools/requirements-analysis.txt) in a
+**dedicated analysis venv** using its absolute Python path, then verify:
+
+```powershell
+& $analysisPython -m pip install -r .\utilities\open_source\scenario_automation\automation_v2\tools\requirements-analysis.txt
+& $analysisPython -B .\utilities\open_source\scenario_automation\automation_v2\tools\analyze_workload.py --check-dependencies
+```
+
+Resolve `$analysisPython` from the actual venv location; do not install into a
+shared pyenv version or upgrade its pip. Configure the per-job `analysis` object
+with `enabled: true`, `pythonPath`, and, for power results,
+`powerCalculationScript` plus a verified `deviceName` or run `dut_type`.
+Validate read/execute/write access under the actual task identity before live
+execution; the interactive user's access does not prove SYSTEM's. Missing
+dependencies fail that job's preflight before submission. No packages, identity,
+permissions, tasks, or live configs are changed automatically.
+
+The supplied power calculation script is authoritative. The helper does not
+substitute the separate extractor/dashboard formulas, which differ for some
+devices. Missing required rails produce unavailable calculations, not zero
+power. Source `*power_light.csv` files are read independently per iteration.
+Performance inputs accept `*perfMetric.csv`, `*PerfMetrics.csv`, and the current
+`perf_utc\*PerfUtcMetrics.csv` format, case-insensitively. Ambiguous source files,
+invalid/nonfinite values, and unsupported devices block analysis.
+
+Outputs are written **directly in the result folder containing the iteration
+folders**, using `<workload>_plan<PlanID>_scenario<ScenarioID>_analysis`:
+
+- `.xlsx`: `Metrics` columns `metric | it1 | ... | itN | P50 | P70 | P90 | CoV`,
+  grouped into raw power rails, per-iteration calculated power, and performance
+  metrics. `Summary` shows identity, iteration/metric coverage and calculation
+  outputs not emitted by the selected script; `Sources`/`Notes` preserve provenance.
+- `.pptx`: overview plus an editable native percentile scatter chart per metric,
+  raw observations, retained 1.5 x IQR outliers, P50/P70/P90 markers, n/N, and CoV.
+- `.json`: validated, versioned result with invocation/source hashes,
+  output paths/hashes, iteration counts and per-metric samples/statistics.
+
+Percentiles use inclusive linear interpolation (Excel `PERCENTILE.INC`).
+CoV is population standard deviation divided by absolute mean, displayed as a
+percentage. Failed/missing values remain blank and are excluded from statistics;
+zero-mean CoV is unavailable. Repeated metric occurrences remain separate rows.
+Partial reports are marked `partial`, and the helper returns 2 rather than
+success. Analysis failures make `daily_run.ps1` return nonzero without changing
+workload statuses or resubmitting. Source data is never rewritten. Verified
+identical reports are reused; changed inputs/outputs get an unused numeric suffix.
+
+For analysis-only recovery, resolve the existing row's identities and actual
+parent result folder, then run the helper without rerunning the workload:
+
+```powershell
+$arguments = @(
+    '-B', '.\utilities\open_source\scenario_automation\automation_v2\tools\analyze_workload.py',
+    '--result-dir', $resultFolder, '--workload', $workload, '--profile', $profile,
+    '--plan-id', $planId, '--scenario-id', $scenarioId, '--iterations', $iterations
+)
+# For power data, append the verified --power-calculation-script and --device-name.
+& $analysisPython @arguments
+```
+
+### Predictable output contract
+
+The [dataanalysis agent](../../../../.github/agents/dataanalysis.agent.md) defines
+numbered inputs, validation/access gates, fixed workflow and a fixed final-response
+template. The helper also enforces its output contract in code, rather than
+relying on prompt wording. Normal CLI operations return exactly one JSON object
+on stdout; calculation-script output and error diagnostics go to stderr.
+`--help` remains human-readable. Exit codes: **0 pass, 2 partial, 1 blocked**.
+
+Single analyses, comparisons, dependency checks and handled errors all have
+these top-level fields (`schemaVersion: 1`):
+
+```text
+schemaVersion, kind, status, workloadStatus, context, counts, tools,
+metricCount, metrics, issues, excel, powerpoint, manifest, outputHashes
+```
+
+`kind` is `analysis`, `comparison`, or `dependencies`; analysis `status` is
+`pass`, `partial`, `blocked`, or `skipped`, separate from `workloadStatus`.
+`counts` has `requested`, `completed`, `passed`, `failed`, `terminated`, `skipped`.
+Unverified counts/paths are null, not invented zeros or intended output files.
+Each analysis metric records group/name/unit, ordered values, valid/requested
+sample counts, P50/P70/P90 and CoV. Missing samples stay null. Comparison metrics
+record baseline/candidate measurements and deltas; root counts describe the
+candidate, with baseline counts/identity in `context.baseline`.
+
+The JSON retains the existing `context`, `excel`, `powerpoint`, `metricCount`,
+`issues` and `outputHashes` fields. Existing reports are not rewritten when
+schema/code changes; generation uses unused numeric suffixes.
+
+### Optional explicit baseline-versus-candidate comparison
+
+Comparison is analysis-only and never runs a workload or chooses a baseline:
+
+```powershell
+$arguments = @(
+    '-B', '.\utilities\open_source\scenario_automation\automation_v2\tools\analyze_workload.py',
+    '--baseline-manifest', $baselineManifest,
+    '--candidate-manifest', $candidateManifest
+)
+& $analysisPython @arguments
+```
+
+Select two **versioned single-invocation manifests** for distinct invocations of
+the same workload. Legacy unversioned reports require an explicitly requested
+analysis-only upgrade from their existing raw sources; no automatic migration,
+overwrite or recollection is performed. Do not mix comparison and single-run
+CLI flags.
+
+The helper verifies source/report hashes, workload identity, metric units,
+measurement tools/settings and calculation-script provenance. Known incompatible
+collection settings or calculation hashes block comparison. Unknown settings,
+different profiles/devices/architectures, partial coverage and unmatched metrics
+are explicitly disclosed as partial, never assumed comparable.
+
+Outputs are beside the candidate manifest, named
+`<workload>_baseline_plan<B>_scenario<S>_candidate_plan<C>_scenario<T>_comparison`
+with `.xlsx`, `.pptx`, `.json` extensions. Existing files are preserved and
+identical verified comparisons reused.
+
+- Excel: `Summary`, `Comparison`, `Sources`, `Notes`; matched/unmatched metric
+  coverage, both n/N counts, P50/P70/P90, absolute/% changes, CoV and CoV deltas.
+- PowerPoint: overview and editable overlaid percentile curves/raw observations/
+  retained outliers per metric, with both n/N and statistic summaries.
+- JSON: versioned comparison result, both identities, samples, deltas and hashes.
+
+Changes are **candidate minus baseline**; percentages divide by the absolute
+baseline. A zero baseline yields an unavailable percentage, never infinity.
+CoV deltas are percentage points. P50 direction only means increase/decrease/
+unchanged: no automatic improvement, regression threshold, statistical
+significance or winner is claimed. Missing values are never zero-filled.
+
+Focused checks use only synthetic results/mocked infrastructure:
+
+```powershell
+& $analysisPython -B -m unittest discover -s .\utilities\open_source\scenario_automation\automation_v2\tests -p test_dataanalysis.py
+powershell.exe -NoProfile -File .\utilities\open_source\scenario_automation\automation_v2\tests\dataanalysis_test.ps1
+```
 
 ## Logs
 
@@ -613,8 +776,8 @@ the task).
 
 | Code | Meaning |
 |---|---|
-| `0` | All enabled jobs submitted (or correctly skipped). Includes `-DryRun` success. |
-| `1` | Some jobs succeeded or were skipped, but at least one failed. |
+| `0` | All enabled jobs submitted (or correctly skipped), with no requested analysis failure. Includes `-DryRun` success; submission does not prove workload success. |
+| `1` | Some jobs succeeded or were skipped but at least one failed, or requested dataanalysis failed/produced partial results. |
 | `2` | Every enabled job failed. |
 | `3` | Pre-flight failed: HOBLweb unreachable, Poke task missing, config invalid, log dir not writable, or another `daily_run` already holds the lock. |
 

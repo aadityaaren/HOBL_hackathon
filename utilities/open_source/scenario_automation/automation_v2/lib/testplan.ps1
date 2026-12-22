@@ -114,13 +114,7 @@ function ConvertFrom-HoblTestplan {
         }
         $paramString = $paramParts -join ' '
 
-        # Pull row-level overrides out of the parameter dict so they don't
-        # also get echoed inside the Parameters string. HOBLweb stores
-        # Iterations as a STRING, not an int.
-        $iterations = '1'
-        if ($params.Contains('global:iterations')) {
-            $iterations = [string]$params['global:iterations']
-        }
+        [void](Get-HoblWorkloadIterations -Parameters $paramString)
 
         $rows += [pscustomobject]@{
             # Match the on-disk shape of a known-working plan (PlanID 2053
@@ -134,7 +128,9 @@ function ConvertFrom-HoblTestplan {
             Enabled    = '1'
             Scenario   = $scenario
             Parameters = $paramString
-            Iterations = $iterations
+            # HOBLweb expands this count independently of the core's
+            # global:iterations loop. Submit the core invocation only once.
+            Iterations = '1'
             Expand     = @()
             Expansions = $null
             Meta       = [pscustomobject]@{}
@@ -210,6 +206,21 @@ function ConvertFrom-HoblTestplan {
         StudyType = $studyType
         Rows      = $cleanRows
     }
+}
+
+function Get-HoblWorkloadIterations {
+    param([string]$Parameters = '')
+    $value = '1'
+    foreach ($token in (ConvertTo-HoblTestplanTokens -Text $Parameters)) {
+        if ($token -match '^global:iterations=(.*)$') {
+            $value = $Matches[1]
+        }
+    }
+    $count = 0
+    if (-not [int]::TryParse($value, [ref]$count) -or $count -lt 1) {
+        throw " ERROR - global:iterations must be a positive integer; received '$value'."
+    }
+    return $count
 }
 
 # Quote-aware tokenizer. Splits on whitespace EXCEPT inside double quotes;

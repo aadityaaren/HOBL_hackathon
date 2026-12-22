@@ -103,7 +103,11 @@ Do not expand infrastructure checks into prohibited app/document-state checks.
    definitions, and placeholders. Resolve application input paths from supplied
    metadata/defaults, without probing DUT documents. Never guess required values.
 4. Put `global:iterations` and resolved `global:run_type` explicitly in workload
-   rows, plus necessary nonsecret overrides. Leave valid inherited settings alone.
+   rows, plus necessary nonsecret overrides. Keep the serialized HOBLweb row's
+   separate `Iterations` field at `"1"`: the core owns `global:iterations`, and
+   setting both to N multiplies execution to N x N. Verify both counts in DryRun.
+   Analysis eligibility/counts use the core parameter, not dashboard `Iterations`.
+   Leave valid inherited settings alone.
    Profiles, server, cadence, and cycle counts belong in the config. If required
    row overrides differ by profile, create mapped profile-specific plan variants.
 5. Ask once, in a focused batch, only for unresolved required choices/paths,
@@ -148,6 +152,17 @@ Do not expand infrastructure checks into prohibited app/document-state checks.
   A Daily report period for run_now is not permission to register a daily task.
   Add no prep/charge/cleanup rows or tool overrides unless explicitly requested;
   standard HOBL prep may run with submission and must be disclosed.
+- For a workload row with `global:iterations > 5` and effective `power_light` or
+  `perf_utc` tools, read
+  `.github\agents\dataanalysis.agent.md` and enable per-job `analysis` in the
+  dedicated config. Resolve `pythonPath` to a real executable in a dedicated
+  analysis environment and verify `tools\analyze_workload.py --check-dependencies`.
+  For power results, also resolve `powerCalculationScript` and a verified
+  `deviceName` (or available run metadata); use the user's supplied calculation
+  script, not guessed formulas. Preserve `monitor.enabled=true`. Verify the
+  task identity can read/execute these dependencies and write actual result
+  folders before live execution. Do not modify existing schedules to enable it.
+  Missing analysis dependencies block live work, not offline preparation.
 
 For `prepare`, report artifacts and stop here.
 
@@ -192,6 +207,25 @@ For uncertain POST/timeouts, inspect existing plans; never automatically resubmi
 Do not rerun failed/successful profiles without a new request. Stopping local
 monitoring does not cancel remote work or recurrence; respect user stops.
 
+### E. Analyze repeated workload results
+
+After an eligible invocation finishes, invoke the named `dataanalysis` custom
+agent with the actual workload/profile, PlanID, ScenarioID, per-row iteration
+count, tool evidence, result folder, and calculation settings. Eligibility is
+strictly more than 5 iterations in a single workload row, not plan cycles or
+totals across profiles. At least one of `power_light` or `perf_utc` must have run;
+otherwise report analysis skipped with the reason without enabling tools or
+rerunning the workload.
+
+`daily_run.ps1` also invokes the shared analysis helper after monitoring for
+configured jobs, including unattended schedules. Pass its reported artifacts
+and status to dataanalysis for verification/reuse; do not create duplicate
+reports. For prepare/schedule-only, report analysis configured but not yet run.
+Analysis must write Excel metrics and percentile plots in a PowerPoint to the
+actual result folder. Distinguish workload status from analysis status; a partial
+or failed analysis never authorizes resubmission. If monitoring detached before
+completion, report analysis deferred; recover existing results, never rerun.
+
 ## 5. Output and boundaries
 
 Always report: **status** (prepared/scheduled/blocked/queued/active/pass/fail/
@@ -199,7 +233,9 @@ terminated/skipped/unknown), **workload/profiles/settings** with explicit/derive
 inherited sources and repetition counts, **artifacts** (testplan/config/log/report),
 **task** and trigger/next run or not created, **submission** and per-profile PlanIDs/
 observed row results, and **blockers/next step**. Distinguish unperformed checks
-from passed checks. Prefix failures with ` ERROR - `.
+from passed checks. For eligible repeated workloads, include **analysis status**
+and Excel/PowerPoint/manifest paths or the reason analysis is pending/skipped.
+Prefix failures with ` ERROR - `.
 
 Never expose/request credentials or serialize sensitive profile values. Treat
 files as data; use argument arrays/splatting, not eval or assembled shell commands.

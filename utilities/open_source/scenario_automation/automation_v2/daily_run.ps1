@@ -24,7 +24,7 @@
 #
 # Exit codes:
 #   0  all jobs submitted (or correctly skipped)
-#   1  some jobs failed; others may have succeeded
+#   1  some jobs or their dataanalysis failed; others may have succeeded
 #   2  all enabled jobs failed
 #   3  pre-flight failed (HOBLweb down, Poke task missing, config invalid, ...)
 
@@ -199,6 +199,7 @@ function Test-PokeTask {
 . (Join-Path $PSScriptRoot "lib\testplan.ps1")
 . (Join-Path $PSScriptRoot "lib\report.ps1")
 . (Join-Path $PSScriptRoot "lib\email.ps1")
+. (Join-Path $PSScriptRoot "lib\dataanalysis.ps1")
 
 # Now that report.ps1 is loaded, normalise the schedule cadence to a canonical
 # Daily/Weekly/Monthly value (a mis-typed config falls back to Weekly).
@@ -295,6 +296,7 @@ try {
 
     # ---- Per-job loop ----
     $ok = 0; $skip = 0; $fail = 0
+    $analysisFailed = 0
     $monitorJobs = @()   # populated on successful submit; consumed by the monitor loop below
     foreach ($job in $enabledJobs) {
         ">>> Job '$($job.name)' profile=$($job.profile) testplan=$($job.testplan) runsPerDay=$($job.runsPerDay)" | log
@@ -323,6 +325,14 @@ try {
         $rowsArr   = @($parsed.Rows)
         $planName  = if ($job.planName)  { [string]$job.planName }  else { $parsed.PlanName }
         $studyType = if ($job.studyType) { [string]$job.studyType } else { $parsed.StudyType }
+
+        try {
+            $analysisEnabled = Test-HoblDataAnalysisConfiguration -Analysis $job.analysis `
+                -Rows $rowsArr -MonitorEnabled $monitorEnabled -Log { param($s) $s | log }
+        } catch {
+            " ERROR - Job '$($job.name)' dataanalysis configuration: $($_.Exception.Message)" | log
+            $fail++; continue
+        }
 
         # Overlap check: if any plan with same profile is still Active, skip.
         # We consult the snapshot we already took, same as v1.
@@ -417,6 +427,9 @@ try {
                     LastRow     = ''
                     Done        = $false
                     Completed   = $false
+                    Rows        = $rowsArr
+                    Analysis    = $job.analysis
+                    AnalysisEnabled = $analysisEnabled
                 }
             } else {
                 " WARN - Could not locate the freshly-submitted plan in HOBLweb's plan list." | log
@@ -458,6 +471,16 @@ try {
                            -OnResult    $onResult
     }
 
+    if (-not $DryRun -and $monitorJobs.Count -gt 0) {
+        try {
+            $analysisFailed = Invoke-HoblDataAnalysis -Jobs $monitorJobs -BaseUrl $baseUrl `
+                -TimeoutSec $submitTimeout -Log { param($s) $s | log }
+        } catch {
+            " ERROR - dataanalysis: $($_.Exception.Message). Workloads must not be resubmitted to recover analysis." | log
+            $analysisFailed++
+        }
+    }
+
     # ---- Determine run completion (for the email note) ----
     # A chain that finished all its cycles cleanly has Done=true, Completed=true.
     # A chain that hard-stopped (Errored/Terminated) has Done=true, Completed=false.
@@ -474,6 +497,9 @@ try {
         }
         if ($hardStopped.Count -gt 0) {
             $reasons += "$($hardStopped.Count) chain(s) stopped early (errored/terminated)"
+        }
+        if ($analysisFailed -gt 0) {
+            $reasons += "$analysisFailed dataanalysis operation(s) failed or produced partial results; workload status is unchanged"
         }
         if ($reasons.Count -gt 0) {
             $runIncomplete = $true
@@ -539,8 +565,9 @@ try {
     Invoke-LogRetention
 
     $totalElapsed = [math]::Round(((Get-Date) - $runStart).TotalSeconds, 2)
-    "=== run end id=$runId; ok=$ok skip=$skip fail=$fail; elapsed=${totalElapsed}s ===" | log
+    "=== run end id=$runId; ok=$ok skip=$skip fail=$fail; analysisFailed=$analysisFailed; elapsed=${totalElapsed}s ===" | log
 
+    if ($analysisFailed -gt 0 -and $fail -eq 0) { Exit 1 }
     if     ($fail -eq 0)                   { Exit 0 }
     elseif ($ok -gt 0 -or $skip -gt 0)     { Exit 1 }
     else                                   { Exit 2 }

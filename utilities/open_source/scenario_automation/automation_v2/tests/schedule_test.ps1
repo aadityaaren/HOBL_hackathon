@@ -3,6 +3,7 @@ $ErrorActionPreference = 'Stop'
 $automation = Split-Path -Parent $PSScriptRoot
 . (Join-Path $automation 'lib\testplan.ps1')
 . (Join-Path $automation 'lib\schedule.ps1')
+. (Join-Path $automation 'lib\submit.ps1')
 
 function Assert-True {
     param([bool]$Condition, [string]$Message)
@@ -34,7 +35,7 @@ try {
   "extension": {"retain": ["first", {"nested": true}]},
   "email": {"enabled": false},
   "jobs": [
-    {"name": "unrelated", "enabled": false, "profile": "other", "testplan": "testplans\\old.ps1", "runsPerDay": 3, "custom": "keep"}
+    {"name": "unrelated", "enabled": false, "profile": "other", "testplan": "testplans\\old.ps1", "runsPerDay": 3, "custom": "keep", "analysis": {"enabled": true, "deviceName": "Heracles"}}
   ],
   "schedule": {"frequency": "Daily", "time": "22:00", "dayOfWeek": "Monday", "dayOfMonth": 1}
 }
@@ -58,12 +59,36 @@ try {
     Assert-True ([System.IO.File]::ReadAllText($config) -ceq $initial) 'Preparation wrote configuration.'
 
     $parsed = ConvertFrom-HoblTestplan -Path $plan
-    Assert-True ($parsed.Rows[0].Iterations -eq '2' -and $parsed.StudyType -eq 'Perf') 'Generated testplan parameters did not round-trip.'
+    Assert-True ($parsed.Rows[0].Iterations -ceq '1' -and $parsed.StudyType -eq 'Perf') 'The dashboard must invoke each workload row once.'
+    Assert-True ((Get-HoblWorkloadIterations -Parameters $parsed.Rows[0].Parameters) -eq 2) 'Core iteration parameters did not round-trip.'
     Assert-True ($parsed.Rows[0].Parameters -like '*global:tools="display perf_utc"*') 'Quoted tools did not round-trip.'
+
+    $iterationPlan = Join-Path $plans 'ten_iterations.ps1'
+    Set-Content -LiteralPath $iterationPlan -Value '.\hobl.cmd -p $ARGS[0] -s sample global:iterations=10 global:run_type=Perf global:tools="+perf_utc run_report power_light"'
+    $ten = ConvertFrom-HoblTestplan -Path $iterationPlan
+    function Invoke-WebRequest {
+        param($Uri, $Method, [switch]$UseBasicParsing, $TimeoutSec, $ContentType, $Body)
+        $script:submittedBody = $Body | ConvertFrom-Json
+        return [pscustomobject]@{ Content = '{"redirectToUrl":"/plan/Plans"}' }
+    }
+    $null = Submit-HoblPlan -BaseUrl 'http://unused' -Profile 'DUT One' -PlanName $ten.PlanName `
+        -PlanRows @($ten.Rows) -StudyType $ten.StudyType
+    $submittedRows = @($script:submittedBody.planRows)
+    Assert-True ($submittedRows.Count -eq 1 -and $submittedRows[0].Iterations -ceq '1') 'Submission must not expand ten core iterations into ten dashboard records.'
+    $coreIterations = Get-HoblWorkloadIterations -Parameters $submittedRows[0].Parameters
+    Assert-True ($coreIterations -eq 10 -and ([int]$submittedRows[0].Iterations * $coreIterations) -eq 10) 'Submitted dashboard and core counts must produce exactly ten attempts.'
+    Set-Content -LiteralPath $iterationPlan -Value '.\hobl.cmd -p $ARGS[0] -s sample global:run_type=Perf'
+    $single = ConvertFrom-HoblTestplan -Path $iterationPlan
+    Assert-True ($single.Rows[0].Iterations -ceq '1' -and (Get-HoblWorkloadIterations -Parameters $single.Rows[0].Parameters) -eq 1) 'Omitted iteration override must retain one execution.'
+    foreach ($invalidCount in @('0', '-1', 'invalid', '2147483648')) {
+        Set-Content -LiteralPath $iterationPlan -Value ".\hobl.cmd -p DUT -s sample global:iterations=$invalidCount"
+        Assert-Rejected { ConvertFrom-HoblTestplan -Path $iterationPlan } '*global:iterations must be a positive integer*'
+    }
 
     Save-HoblScheduleConfiguration -Path $config -Prepared $prepared
     $saved = Get-Content -LiteralPath $config -Raw | ConvertFrom-Json
     Assert-True ($saved.extension.retain[1].nested -and $saved.email.enabled -eq $false) 'Saving lost unrelated configuration.'
+    Assert-True ($saved.jobs[0].analysis.enabled -and $saved.jobs[0].analysis.deviceName -eq 'Heracles') 'Registration lost per-job analysis settings.'
     Assert-True (@(Get-ChildItem -LiteralPath $temporary -Filter '*.bak').Count -eq 1) 'Saving must keep a backup.'
     $again = New-HoblScheduleConfiguration @options
     Assert-True ($again.Config.jobs.Count -eq 2) 'Identical registration duplicated a job.'
