@@ -6,6 +6,7 @@ import subprocess
 import threading
 import time
 import uuid
+from pathlib import Path
 
 
 class AgencySession:
@@ -20,6 +21,11 @@ class AgencySession:
         self.rpc_id = 0
         self.closed = False
         self.steering = False
+        self.journal_path = None
+        self.journal_offset = 0
+        self.journal_discarding = False
+        self.journal_stop = threading.Event()
+        self.journal_thread = None
 
     def send(self, message):
         with self.write_lock:
@@ -50,9 +56,12 @@ class AgencySession:
         run = app.store.get(self.run_id)
         directory = app.data / self.run_id
         directory.mkdir(parents=True, exist_ok=True)
+        launch_id = str(uuid.uuid4())
+        home = Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot")
+        self.journal_path = home / "session-state" / launch_id / "events.jsonl"
         command = [
             app.agency, "copilot", "--acp", "--agent", "workload-orchestrator", "--source", "repo",
-            "--session-id", str(uuid.uuid4()),
+            "--session-id", launch_id,
         ]
         if run["inputs"]["permission_mode"] == "allow-all":
             command.append("--allow-all")
@@ -112,6 +121,74 @@ class AgencySession:
             "cwd": str(app.repo), "requested_permission": run["inputs"]["permission_mode"],
         }, "workload-orchestrator")
         self.options(options)
+        self.journal_thread = threading.Thread(target=self.watch_journal, daemon=True)
+        self.journal_thread.start()
+
+    def watch_journal(self):
+        while not self.closed:
+            self.read_journal()
+            if self.journal_stop.wait(1):
+                break
+        self.read_journal()
+
+    def read_journal(self):
+        if self.journal_path is None:
+            return
+        try:
+            with self.journal_path.open("rb") as stream:
+                stream.seek(self.journal_offset)
+                for _ in range(2000):
+                    line = stream.readline(16 * 1024 * 1024 + 1)
+                    if not line:
+                        break
+                    if not line.endswith(b"\n"):
+                        if len(line) > 16 * 1024 * 1024:
+                            self.journal_discarding = True
+                            self.journal_offset = stream.tell()
+                            continue
+                        break
+                    self.journal_offset = stream.tell()
+                    if self.journal_discarding:
+                        self.journal_discarding = False
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except (ValueError, UnicodeError):
+                        continue
+                    if isinstance(event, dict):
+                        self.subagent_event(event)
+        except OSError:
+            # The journal can appear after ACP connects or be unavailable on this runtime.
+            pass
+
+    def subagent_event(self, event):
+        kind = event.get("type")
+        if kind not in {"subagent.started", "subagent.configured", "subagent.completed"}:
+            return
+        agent, data = event.get("agentId"), event.get("data")
+        if not isinstance(agent, str) or not agent or not isinstance(data, dict):
+            return
+        name, model = data.get("agentName"), data.get("model")
+        values = {}
+        if isinstance(name, str) and name:
+            values["name"] = name
+        if isinstance(model, str) and model:
+            values.update(model=model, model_source="Runtime session journal")
+        if kind != "subagent.configured":
+            values["status"] = "finished" if kind == "subagent.completed" else "working"
+        with self.app.lock:
+            self.app.agent_update(self.run_id, agent, **values)
+            agents = self.app.store.get(self.run_id)["agents"]
+            current = agents[agent]
+            name = current.get("name")
+            if name and name != agent:
+                named = agents.get(name, {})
+                if kind == "subagent.started" or named.get("runtime_agent_id") in {None, agent}:
+                    self.app.agent_update(
+                        self.run_id, name, runtime_agent_id=agent,
+                        model=current.get("model"), model_source=current.get("model_source"),
+                    )
+        self.app.store.event(self.run_id, "runtime.subagent", {"type": kind, **values}, agent)
 
     def options(self, options, agent="workload-orchestrator"):
         values = {o["id"]: o.get("currentValue") for o in options if "id" in o}
@@ -150,6 +227,7 @@ class AgencySession:
             self.app.store.expire(self.run_id, "Agency connection closed")
             if not self.closed:
                 self.closed = True
+                self.journal_stop.set()
                 self.app.store.update(self.run_id, status="disconnected")
 
     def read_stderr(self):
@@ -163,7 +241,8 @@ class AgencySession:
             kind = update.get("sessionUpdate", "update")
             if kind == "agent_thought_chunk":
                 return
-            agent = params.get("agentId") or update.get("agentId") or "workload-orchestrator"
+            meta = update.get("_meta", {}).get("github.com/copilot", {})
+            agent = params.get("agentId") or update.get("agentId") or meta.get("agentId") or "workload-orchestrator"
             self.app.store.event(self.run_id, "acp." + kind, update, agent)
             if kind == "config_option_update":
                 self.options(update.get("configOptions", []), agent)
@@ -240,9 +319,13 @@ class AgencySession:
 
     def close(self):
         with self.close_lock:
-            if self.closed and (self.process is None or self.process.poll() is not None):
-                return
+            stopped = self.closed and (self.process is None or self.process.poll() is not None)
             self.closed = True
+            self.journal_stop.set()
+        if self.journal_thread:
+            self.journal_thread.join()
+        if stopped:
+            return
         if self.process and self.process.poll() is None:
             try:
                 self.process.stdin.close()

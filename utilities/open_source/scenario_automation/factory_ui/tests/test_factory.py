@@ -314,6 +314,63 @@ class TransportTests(Fixture):
             }}})
         self.assertEqual(set(self.app.store.get(run["id"])["usage"]["agents"]), {"child-id", "workload-orchestrator"})
 
+    def test_child_metadata_configuration_does_not_change_parent_model(self):
+        run = self.run_record()
+        session = AgencySession(self.app, run["id"])
+        session.options([{"id": "model", "currentValue": "parent-model"}])
+        session.notification({"method": "session/update", "params": {"update": {
+            "sessionUpdate": "config_option_update",
+            "_meta": {"github.com/copilot": {"agentId": "child-id"}},
+            "configOptions": [{"id": "model", "currentValue": "child-model"}],
+        }}})
+        agents = self.app.store.get(run["id"])["agents"]
+        self.assertEqual(agents["child-id"]["model"], "child-model")
+        self.assertEqual(agents["workload-orchestrator"]["model"], "parent-model")
+
+    def test_journal_models_correlate_children_without_replaying_or_retaining_content(self):
+        run = self.run_record()
+        session = AgencySession(self.app, run["id"])
+        session.journal_path = self.root / "events.jsonl"
+        session.read_journal()
+        self.app.agent_update(run["id"], "specgen", status="working", stage="specification")
+        events = [
+            {"type": "assistant.message", "data": {"content": "not retained"}},
+            {"type": "subagent.started", "agentId": "first", "data": {
+                "agentName": "specgen", "model": "child-model", "agentDescription": "not retained",
+            }},
+            {"type": "subagent.started", "agentId": "second", "data": {
+                "agentName": "specgen", "model": "second-model",
+            }},
+            {"type": "subagent.completed", "agentId": "first", "data": {
+                "agentName": "specgen", "model": "child-model",
+            }},
+        ]
+        session.journal_path.write_bytes(b"".join(json.dumps(e).encode() + b"\n" for e in events))
+        session.read_journal()
+        agents = self.app.store.get(run["id"])["agents"]
+        self.assertEqual(agents["specgen"]["model"], "second-model")
+        self.assertEqual(agents["specgen"]["stage"], "specification")
+        self.assertEqual(agents["first"]["status"], "finished")
+        self.assertEqual(agents["second"]["name"], "specgen")
+        count = len(self.app.store.events(run["id"]))
+        session.read_journal()
+        self.assertEqual(len(self.app.store.events(run["id"])), count)
+        update = json.dumps({"type": "subagent.configured", "agentId": "second",
+                             "data": {"model": "updated-model"}}).encode()
+        with session.journal_path.open("ab") as stream:
+            stream.write(update[:20])
+        session.read_journal()
+        self.assertEqual(len(self.app.store.events(run["id"])), count)
+        with session.journal_path.open("ab") as stream:
+            stream.write(update[20:] + b"\n")
+        session.read_journal()
+        agents = self.app.store.get(run["id"])["agents"]
+        self.assertEqual(agents["specgen"]["model"], "updated-model")
+        self.assertNotIn("workload-orchestrator", agents)
+        self.assertNotIn("not retained", json.dumps(self.app.store.events(run["id"])))
+        session.subagent_event({"type": "subagent.started", "agentId": "third", "data": {"agentName": "specgen"}})
+        self.assertIsNone(self.app.store.get(run["id"])["agents"]["specgen"]["model"])
+
     def test_bridge_tool_contract(self):
         self.assertEqual(bridge.handle({"method": "initialize", "params": {"protocolVersion": "x"}})["protocolVersion"], "x")
         tools = bridge.handle({"method": "tools/list"})["tools"]

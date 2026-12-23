@@ -83,7 +83,16 @@ usage dumps, session identifiers or a general message box. The theme control is
 an icon with an action tooltip. Results Analysis and Environment remain separate.
 
 Models are shown only when reported for that agent; an unavailable child model
-is not replaced with the parent's model. Agent names that have not been supplied
+is not replaced with the parent's model. Child identities in ACP metadata are
+preserved. Because this runtime does not send child model configuration over
+ACP, the host also incrementally reads only child lifecycle identity/model fields
+from the launched session's `events.jsonl` under
+`$COPILOT_HOME\session-state` (default `~\.copilot\session-state`). This read-only
+fallback does not retain message/thought content or scan other sessions. If the
+journal is unavailable or has no model, the UI shows **Model not reported**.
+Named stage cards are not duplicated while matching runtime children are active;
+simultaneous children retain their individual models.
+Agent names that have not been supplied
 are labeled as unreported. Foreground idle, process exit, scheduling and
 submission do not establish DUT success.
 

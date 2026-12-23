@@ -165,6 +165,16 @@ CHECK = r'''
   renderWorkspace();
   check(document.querySelector('[data-agent="specgen"]').textContent.includes("Model not reported"), "Unknown child model was guessed");
   state.run.agents.specgen.model = childModel;
+  state.run.agents["runtime-child"] = {name: "specgen", model: "runtime-child-model", status: "working"};
+  renderWorkspace();
+  check(document.querySelector('[data-agent="runtime-child"]').textContent.includes("specgen"), "Child runtime name missing");
+  check(document.querySelector('[data-agent="runtime-child"]').textContent.includes("runtime-child-model"), "Child runtime model missing");
+  check(!document.querySelector('[data-agent="specgen"]'), "Named stage duplicates the running child");
+  state.run.agents["runtime-child-two"] = {name: "specgen", model: "another-child-model", status: "working"};
+  renderWorkspace();
+  check(document.querySelector('[data-agent="runtime-child-two"]').textContent.includes("another-child-model"), "Concurrent child model missing");
+  delete state.run.agents["runtime-child"];
+  delete state.run.agents["runtime-child-two"];
   renderWorkspace();
   const input = document.querySelector("#questions input");
   input.value = 45;
@@ -309,6 +319,13 @@ def main():
                     subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     process.wait(timeout=30)
+                # Browser helpers can release inherited log handles after the parent exits.
+                for _ in range(50):
+                    try:
+                        (root / "browser.log").unlink(missing_ok=True)
+                        break
+                    except PermissionError:
+                        time.sleep(0.1)
             server.shutdown()
             thread.join()
             server.server_close()

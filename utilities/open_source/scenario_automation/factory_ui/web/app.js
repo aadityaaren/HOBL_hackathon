@@ -162,12 +162,14 @@ function renderWorkspace() {
   const waiting = new Set(pending.map(q => q.origin));
   const activeStates = new Set(["starting", "queued", "working", "blocked", "waiting for child", "waiting for user", "needs input", "awaiting approval"]);
   const terminal = ["finished", "failed", "interrupted", "disconnected"].includes(r.status);
-  const active = terminal ? [] : Object.entries(r.agents).filter(([name, a]) =>
+  let active = terminal ? [] : Object.entries(r.agents).filter(([name, a]) =>
     waiting.has(name) || activeStates.has(String(a.status || "").replaceAll("_", " ")));
+  const runtimeNames = new Set(active.map(([, a]) => a.name).filter(Boolean));
+  active = active.filter(([name]) => !runtimeNames.has(name) || waiting.has(name));
   $("agent-section").hidden = !active.length;
   $("agent-list").replaceChildren(...active.map(([name, a]) => node("article", {
     class: "agent-card", "data-agent": name, title: `${name} / Last reported ${formatTime(a.updated)}`,
-  }, node("div", {class: "agent-identity"}, node("strong", {}, agentName(name)),
+  }, node("div", {class: "agent-identity"}, node("strong", {}, a.name || agentName(name)),
     node("span", {class: "agent-model"}, a.model || "Model not reported")),
   node("span", {class: "agent-state"}, waiting.has(name) ? "Waiting for you" : (a.status || "Unknown").replaceAll("_", " ")))));
   $("question-section").hidden = !pending.length;
