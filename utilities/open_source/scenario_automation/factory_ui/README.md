@@ -82,6 +82,24 @@ spec review. It does not show Logs, Tools, Artifacts or Device tabs, raw activit
 usage dumps, session identifiers or a general message box. The theme control is
 an icon with an action tooltip. Results Analysis and Environment remain separate.
 
+Explicit blockers and failures from orchestrator, specgen, workloadgen and
+workload-execute appear as compact amber/red cards with agent, stage and reported
+reason, including while the overall session is idle. These issues survive
+activity updates, child completion, refresh and host restart. Only an explicit
+working/finished report for the same agent/stage clears that issue; answering a
+question is not proof of recovery and never triggers an automatic execution retry.
+Questions in any stage use the existing forms, including parent-relayed child
+questions. A stage message is not itself an interactive question.
+
+The host retains these reasons independently of the bounded activity history
+and restores older runs from explicit saved stage/error events. If no reason
+was reported, the card says so. Messages are shown as literal text up to 4,000
+characters with a truncation notice; full reports remain in diagnostics.
+Ordinary logs, stderr, recoverable tool errors and natural-language guesses do
+not create failure cards. Reporting depends on agents using the UI bridge:
+the host brief requests actionable blocked/failed messages and proper questions,
+but cannot recover an unreported cause from arbitrary logs.
+
 Models are shown only when reported for that agent; an unavailable child model
 is not replaced with the parent's model. Child identities in ACP metadata are
 preserved. Because this runtime does not send child model configuration over

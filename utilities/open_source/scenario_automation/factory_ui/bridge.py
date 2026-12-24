@@ -7,11 +7,14 @@ import urllib.error
 import urllib.request
 
 TOOLS = [
-    ("stage", "Report a factory stage and agent status; never infer device success.", {
+    ("stage", "Report a factory stage and agent status. For blocked/failed include the actual reason in message. "
+     "Ask user decisions via ask_user (or parent relay), not just this message. "
+     "Report working/finished for the same agent/stage to resolve a prior issue, only after recovery. "
+     "Never infer device success.", {
         "stage": {"type": "string", "enum": ["specification", "generation", "execution", "results"]},
         "agent": {"type": "string"},
         "status": {"type": "string", "enum": ["working", "finished", "blocked", "failed"]},
-        "message": {"type": "string"},
+        "message": {"type": "string", "description": "Concise actionable reason for blocked/failed; include known next step, no secrets or raw logs."},
     }, ["stage", "agent", "status"]),
     ("review_spec", "Present complete CSV for explicit human approval. Blocks until a decision; do not save until approved.", {
         "csv": {"type": "string"}, "destination": {"type": "string"},

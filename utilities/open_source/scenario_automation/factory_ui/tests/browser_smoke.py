@@ -95,6 +95,44 @@ CHECK = r'''
     throw new Error(message);
   };
   const check = (condition, message) => { if (!condition) throw new Error(message); };
+  await until(() => typeof stageTiming === "function", "Stage timing frontend did not finish loading");
+  const stamp = seconds => new Date(Date.UTC(2026, 0, 1) + seconds * 1000).toISOString();
+  const event = (seconds, kind, data={}) => ({at:stamp(seconds),kind,data});
+  const timedRun = {created:stamp(0),updated:stamp(100),stage:"generation",status:"working"};
+  const history = [
+    event(10,"stage",{stage:"specification",status:"working"}),
+    event(20,"request.created",{id:"a"}),event(30,"request.created",{id:"b"}),
+    event(40,"request.answered",{id:"a"}),event(50,"request.answered",{id:"b"}),
+    event(70,"stage",{stage:"generation",status:"working"}),
+    event(100,"stage",{stage:"generation",status:"finished"}),
+  ];
+  let times = stageTiming(timedRun,history,[],Date.parse(stamp(120)));
+  check(times.inputs.elapsed===10000 && times.specification.elapsed===30000 && times.specification.waiting===30000,"Overlapping waits were not excluded once");
+  check(times.specification.status==="ended" && times.generation.status==="finished","Transition invented successful completion");
+  check(times.generation.elapsed===30000,"Finished stage timer kept ticking");
+  times = stageTiming({...timedRun,stage:"specification"},[...history,
+    event(105,"stage",{stage:"specification",status:"working"}),
+    event(125,"stage",{stage:"specification",status:"finished"})],[],Date.parse(stamp(150)));
+  check(times.specification.elapsed===50000 && times.specification.waiting===30000,"Stage revisit lost earlier timing");
+  const spanning = [history[0],history[1],event(40,"stage",{stage:"generation",status:"working"}),event(60,"request.answered",{id:"a"})];
+  times = stageTiming(timedRun,spanning,[],Date.parse(stamp(100)));
+  check(times.specification.waiting===20000 && times.generation.waiting===20000 && times.generation.elapsed===40000,"Wait crossing stages was misattributed");
+  times = stageTiming({...timedRun,stage:"specification"},history.slice(0,2),[{id:"a",created:stamp(20),status:"pending"}],Date.parse(stamp(60)));
+  const later = stageTiming({...timedRun,stage:"specification"},history.slice(0,2),[{id:"a",created:stamp(20),status:"pending"}],Date.parse(stamp(65)));
+  check(times.specification.elapsed===10000 && later.specification.elapsed===10000 && later.specification.waiting-times.specification.waiting===5000,"Pending approval did not pause active elapsed");
+  const revision = [...history.slice(0,4),event(45,"request.answered",{id:"b"}),event(50,"request.created",{id:"revision"}),event(60,"request.answered",{id:"revision"}),history[5]];
+  times = stageTiming(timedRun,revision,[],Date.parse(stamp(80)));
+  check(times.specification.waiting===35000,"Superseded approval/revision wait was counted incorrectly");
+  const failed = [...history.slice(0,-1),event(90,"runtime.error")];
+  times = stageTiming({...timedRun,status:"failed"},failed,[],Date.parse(stamp(160)));
+  check(times.generation.elapsed===20000,"Failed run kept ticking");
+  times = stageTiming({...timedRun,status:"disconnected"},history.slice(0,-1),[],Date.parse(stamp(160)));
+  check(times.generation.partial,"Missing terminal timestamp was silently treated as exact");
+  times = stageTiming({...timedRun,created:null},[],[],Date.parse(stamp(160)));
+  check(!times.generation.visited && times.generation.partial,"Missing stage start was invented");
+  check(stageTiming({...timedRun,status:"idle"},[...history.slice(0,-1),event(95,"prompt.completed")],[],Date.parse(stamp(160))).generation.elapsed===25000,"Settled stage kept ticking");
+  check(timingEvent(event(1,"acp.agent_message_chunk",{text:"not timing data"}))===null,"Raw activity retained for timing");
+  check(duration(3661000)==="1h 01m 01s","Duration formatting failed");
   await until(() => window.document.querySelector("#connection")?.textContent.includes("Fixture"), "Host not ready");
   check(!location.hash.includes("key="), "Launch key was not removed");
   check(!document.querySelector("#attachments, #input-review"), "Removed new-run controls remain");
@@ -165,6 +203,58 @@ CHECK = r'''
   renderWorkspace();
   check(document.querySelector('[data-agent="specgen"]').textContent.includes("Model not reported"), "Unknown child model was guessed");
   state.run.agents.specgen.model = childModel;
+  const savedTimingState = Object.fromEntries(["run","requests","events","cursor","timingEvents","historyComplete"].map(k=>[k,state[k]]));
+  const timingApi = api;
+  try {
+    const sample = structuredClone(state.run);
+    sample.id="timing-history-fixture";sample.created=stamp(0);sample.stage="specification";
+    const pages = Array.from({length:2205},(_,i)=>({...event(i,"acp.tool_call",{}),seq:i+1}));
+    pages[0]={...event(10,"stage",{stage:"specification",status:"working"}),seq:1};
+    api=async(path,body)=>{
+      if(path.startsWith("/api/run?")) {
+        const after=Number(new URL(path,location.origin).searchParams.get("after"));
+        return {run:sample,requests:[],events:pages.filter(e=>e.seq>after).slice(0,200)};
+      }
+      return timingApi(path,body);
+    };
+    Object.assign(state,{run:sample,requests:[],events:[],cursor:0,timingEvents:[],historyComplete:false,pipelineKey:""});
+    await updateRun();
+    check(!state.historyComplete && document.querySelector('[data-stage-time="specification"]').textContent==="Loading timing...","Partial history claimed complete timing");
+    await updateRun();
+    check(state.historyComplete && state.events.length===2000 && state.timingEvents.some(e=>e.kind==="stage"),"Long history lost early stage timing");
+    check(document.querySelector('[data-stage-time="specification"]').textContent.startsWith("Elapsed"),"Stage timing missing after catch-up");
+    const realNow=Date.now;
+    try {
+      Date.now=()=>Date.parse(stamp(50));renderPipeline();
+      check(document.querySelector('[data-stage-time="specification"]').textContent==="Elapsed 0m 40s","Live stage timer has wrong start");
+      Date.now=()=>Date.parse(stamp(55));renderPipeline();
+      check(document.querySelector('[data-stage-time="specification"]').textContent==="Elapsed 0m 45s","Live stage timer did not advance");
+      state.timingEvents.push(event(60,"stage",{stage:"specification",status:"finished"}));
+      Date.now=()=>Date.parse(stamp(80));renderPipeline();
+      check(document.querySelector('[data-stage-time="specification"]').textContent==="Elapsed 0m 50s","Completed stage timer did not freeze");
+      check(document.querySelector('[data-stage="specification"]').classList.contains("tone-success"),"Explicit stage completion is not green");
+      state.timingEvents.pop();
+      state.timingEvents.push(event(60,"stage",{stage:"specification",status:"failed"}));
+      renderPipeline();
+      check(document.querySelector('[data-stage="specification"]').classList.contains("tone-error"),"Reported stage failure was hidden by a working run state");
+      state.timingEvents.pop();
+    } finally { Date.now=realNow;renderPipeline(); }
+    const step=document.querySelector('[data-stage="specification"]');
+    check(step.classList.contains("tone-active") && step.textContent.includes("Current"),"Current stage is not explicit");
+    const before=step;
+    renderPipeline();
+    check(before===document.querySelector('[data-stage="specification"]'),"Timer tick rebuilt stage cards");
+    state.requests=[{id:"pending",status:"pending",created:stamp(30)}];
+    renderPipeline();
+    check(document.querySelector('[data-stage="specification"]').classList.contains("tone-waiting"),"Pending input not shown in waiting color");
+    state.run={...sample,id:"different-run",created:null,stage:"execution"};
+    state.timingEvents=[];state.requests=[];state.pipelineKey="";
+    renderPipeline();
+    check(document.querySelector('[data-stage-time="execution"]').textContent==="Timing unavailable","Timing leaked between runs");
+  } finally {
+    api=timingApi;Object.assign(state,savedTimingState);state.pipelineKey="";state.questionKey=null;state.specKey="";
+    renderWorkspace();
+  }
   state.run.agents["runtime-child"] = {name: "specgen", model: "runtime-child-model", status: "working"};
   renderWorkspace();
   check(document.querySelector('[data-agent="runtime-child"]').textContent.includes("specgen"), "Child runtime name missing");
@@ -223,7 +313,47 @@ CHECK = r'''
   await selectRun(completedRun.id);
   check(!document.querySelector("#questions input"),"Another run's pending question leaked into this run");
   check(document.getElementById("notice").hidden,"Unexpected UI error: "+document.getElementById("notice").textContent);
-  return {run:state.run.id,questions:"passed",csv:"passed",results:"passed",direct_start:"passed",declutter:"passed",theme:"passed"};
+  await selectRun(ATTENTION_RUN);
+  check(state.run.status==="idle","Idle blocker fixture is not idle");
+  check(document.querySelectorAll(".attention-card").length===1,"Execution blocker is missing or duplicated");
+  check(document.querySelector("#issues").textContent.includes("HOBLweb Poke is missing"),"Execution reason is hidden");
+  check(document.querySelector("#run-calm").hidden,"Blocked execution says no action needed");
+  check(document.querySelector("#run-status .badge").textContent==="blocked","Run summary hides the agent blocker");
+  check(document.querySelector('[data-stage="execution"]').classList.contains("tone-waiting"),"Execution blocker color is inconsistent");
+  check(document.querySelector("#questions .eyebrow").textContent.includes("workload-execute"),"Execution question lost its named origin");
+  const executionInput=document.querySelector("#questions input"), executionForm=document.querySelector("#questions form");
+  executionInput.value="confirmed";
+  const issueCard=document.querySelector(".attention-card");
+  await new Promise(resolve=>setTimeout(resolve,1600));
+  check(document.querySelector("#questions input")===executionInput && executionInput.value==="confirmed","Blocker polling reset the answer");
+  check(document.querySelector(".attention-card")===issueCard,"Unchanged issue cards rebuild on every poll");
+  const realRun=state.run;
+  for (const [index,agent] of FACTORY_AGENTS.entries()) {
+    realRun.attention[agent+":specification"]={id:agent,agent,stage:"specification",status:"failed",
+      message:agent+" <img src=x onerror=alert(1)> "+"x".repeat(4100),at:stamp(0),source:"stage"};
+  }
+  renderWorkspace();
+  check(document.querySelectorAll(".attention-card").length===5,"Named agent failures are missing");
+  check(document.querySelectorAll(".attention-card.tone-error").length===4,"Failures are not red");
+  check(!document.querySelector("#issues img"),"Error text became HTML");
+  check([...document.querySelectorAll(".attention-card")].some(card=>card.textContent.includes("Message truncated")),"Long issue has no truncation label");
+  check(document.querySelector('[data-stage="specification"]').classList.contains("tone-error"),"Past-stage failure disappeared behind current stage");
+  check(executionInput.value==="confirmed","Issue changes reset a pending answer");
+  // Late identity evidence may relabel the question, but must not replace its form.
+  delete state.run.agents["execution-child"].name;
+  delete state.requests.find(q=>q.status==="pending").data.factoryAgent;
+  renderWorkspace();
+  state.run.agents["execution-child"].name="workload-execute";
+  renderWorkspace();
+  check(document.querySelector("#questions input")===executionInput && executionInput.value==="confirmed","Late identity mapping erased the answer");
+  for (const agent of FACTORY_AGENTS) delete realRun.attention[agent+":specification"];
+  renderWorkspace();
+  executionForm.requestSubmit();
+  await until(()=>!state.requests.some(q=>q.status==="pending"),"Execution answer did not reach its request");
+  check(document.querySelectorAll(".attention-card").length===1,"Answering a question silently cleared the blocker");
+  await selectRun(completedRun.id);
+  check(document.querySelector("#issue-section").hidden,"Another run's error leaked into this run");
+  return {run:state.run.id,questions:"passed",csv:"passed",results:"passed",direct_start:"passed",declutter:"passed",theme:"passed",stage_timers:"passed",attention:"passed"};
 })()
 '''
 
@@ -238,6 +368,29 @@ def main():
         repo = Path(__file__).resolve().parents[5]
         app = Factory(repo, root / "data", demo_only=True)
         app.probe()
+        attention_run = app.store.create({
+            "workload_name": "attention_fixture", "workload_definition": "Fixture-only blocker",
+            "scenario_author": "Fixture", "platform": "Windows", "profile": "Fixture DUT",
+            "execution_mode": "prepare", "run_type": "Perf", "iterations": 1,
+            "runs_per_trigger": 1, "email_enabled": False,
+        })
+        attention_id = attention_run["id"]
+        blocked = {"stage": "execution", "agent": "workload-execute", "status": "blocked",
+                   "message": "HOBLweb Poke is missing. Execution cannot continue until the scheduling host is ready."}
+        app.bridge(attention_id, "stage", blocked)
+        app.agent_update(attention_id, "execution-child", name="workload-execute", status="idle", model="Fixture only")
+        app.store.request(attention_id, "form", {
+            "agentId": "execution-child", "factoryAgent": "workload-execute",
+            "message": "Confirm the scheduling host is ready before the agent continues.",
+            "requestedSchema": {"type": "object", "properties": {"confirmation": {"type": "string"}}, "required": ["confirmation"]},
+        })
+        app.store.update(attention_id, status="idle")
+        with app.store.lock:
+            app.store.db.executemany(
+                "INSERT INTO events(run_id,at,kind,data) VALUES (?,?,?,?)",
+                [(attention_id, attention_run["created"], "log", '{"message":"irrelevant diagnostic noise"}')] * 2100,
+            )
+            app.store.db.commit()
         server = build_server(app)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -256,9 +409,15 @@ def main():
                         break
                     time.sleep(0.1)
                 port = int(marker.read_text().splitlines()[0])
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/json") as response:
-                    targets = json.load(response)
-                page = next(t for t in targets if t["type"] == "page")
+                for _ in range(150):
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/json") as response:
+                        targets = json.load(response)
+                    page = next((t for t in targets if t["type"] == "page" and t["url"].startswith(app.url + "/")), None)
+                    if page:
+                        break
+                    time.sleep(0.1)
+                if not page:
+                    raise AssertionError("Isolated browser did not open the fixture host page")
                 devtools = DevTools(page["webSocketDebuggerUrl"])
                 devtools.call("Runtime.enable")
                 for _ in range(150):
@@ -269,7 +428,16 @@ def main():
                         if "context" not in str(error).lower():
                             raise
                     time.sleep(0.1)
-                result = devtools.evaluate(CHECK.replace("PROFILE", json.dumps(str(root))))
+                try:
+                    result = devtools.evaluate(CHECK.replace("PROFILE", json.dumps(str(root))).replace("ATTENTION_RUN", json.dumps(attention_id)))
+                except AssertionError:
+                    print("Frontend diagnostic:", devtools.evaluate("""(async()=>{
+                      let syntax;
+                      try { new Function(await (await fetch('/app.js')).text()); syntax='valid'; }
+                      catch(error) { syntax=String(error); }
+                      return {syntax,ready:document.readyState,timing:typeof stageTiming,title:document.title,origin:location.origin,notice:document.querySelector('#notice')?.textContent};
+                    })()"""))
+                    raise
                 print(json.dumps(result, indent=2))
                 devtools.call("Page.reload")
                 time.sleep(2)
@@ -279,14 +447,61 @@ def main():
                 if devtools.errors:
                     raise AssertionError(str(devtools.errors))
                 print("Browser refresh/history: passed. JavaScript exceptions: 0.")
-                devtools.evaluate("""(async()=>{
+                devtools.evaluate(f"(async()=>{{await selectRun({json.dumps(attention_id)});await updateRun();}})()")
+                devtools.call("Page.reload")
+                time.sleep(2)
+                restored = devtools.evaluate("({message:document.querySelector('#issues').textContent, pending:state.requests.filter(q=>q.status==='pending').length})")
+                if "HOBLweb Poke is missing" not in restored["message"] or restored["pending"]:
+                    raise AssertionError("Refresh lost the blocker reason or replayed the execution question")
+                app.bridge(attention_id, "stage", blocked | {"status": "finished"})
+                devtools.evaluate("(async()=>{await updateRun();})()")
+                if not devtools.evaluate("document.querySelector('#issue-section').hidden"):
+                    raise AssertionError("Explicit scoped completion did not clear the issue")
+                devtools.call("Page.reload")
+                time.sleep(2)
+                if not devtools.evaluate("document.querySelector('#issue-section').hidden"):
+                    raise AssertionError("Resolved issue returned after reload")
+                print("Blocker refresh, answered execution question, and explicit resolution: passed.")
+                screenshot_run = devtools.evaluate("""(async()=>{
                   const run=await api('/api/demo',{});
                   await selectRun(run.id);
                   const q=state.requests.find(q=>q.status==='pending');
                   await answer(q.id,{action:'accept',content:{dwell_seconds:45}});
+                  return run.id;
                 })()""")
+                app.store.event(screenshot_run, "stage", {"stage": "specification", "agent": "specgen", "status": "working"})
+                devtools.evaluate("(async()=>{await updateRun();})()")
+                before_reload = devtools.evaluate("stageTiming(state.run,state.timingEvents,state.requests).specification")
+                devtools.call("Page.reload")
+                time.sleep(2)
+                after_reload = devtools.evaluate("stageTiming(state.run,state.timingEvents,state.requests).specification")
+                if after_reload["elapsed"] != before_reload["elapsed"] or after_reload["waiting"] <= before_reload["waiting"]:
+                    raise AssertionError("Refresh lost stage timing or counted approval waiting as elapsed work")
+                print("Stage timers across refresh: passed; approval waiting remains separate.")
+                app.bridge(attention_id, "stage", blocked)
+                app.store.request(attention_id, "form", {
+                    "agentId": "execution-child",
+                    "message": "Confirm the scheduling host is ready before the agent continues.",
+                    "requestedSchema": {"type": "object", "properties": {"ready": {"type": "boolean", "title": "Host ready", "default": False}}},
+                })
+                devtools.evaluate(f"(async()=>{{await selectRun({json.dumps(attention_id)});await updateRun();}})()")
                 for theme in ("dark", "light"):
                     devtools.evaluate(f"applyTheme({json.dumps(theme)})")
+                    contrast = devtools.evaluate("""(()=>{
+                      const css=getComputedStyle(document.documentElement);
+                      const luminance=hex=>{
+                        const rgb=hex.trim().replace('#','').match(/../g).map(v=>parseInt(v,16)/255)
+                          .map(v=>v<=.04045?v/12.92:((v+.055)/1.055)**2.4);
+                        return rgb[0]*.2126+rgb[1]*.7152+rgb[2]*.0722;
+                      };
+                      return ['active','success','waiting','error','neutral'].map(tone=>{
+                        const a=luminance(css.getPropertyValue('--status-'+tone));
+                        const b=luminance(css.getPropertyValue('--status-'+tone+'-bg'));
+                        return {tone,ratio:(Math.max(a,b)+.05)/(Math.min(a,b)+.05)};
+                      });
+                    })()""")
+                    if any(item["ratio"] < 4.5 for item in contrast):
+                        raise AssertionError(f"{theme} status text contrast: {contrast}")
                     for label, width, height in (("desktop", 1440, 1100), ("mobile", 390, 844)):
                         devtools.call("Emulation.setDeviceMetricsOverride", {
                             "width": width, "height": height, "deviceScaleFactor": 1, "mobile": False,
@@ -296,15 +511,22 @@ def main():
                           overflow:document.documentElement.scrollWidth>innerWidth,
                           pipeline:document.querySelector('.run-pipeline').getBoundingClientRect().height>0,
                           agents:document.querySelectorAll('.agent-card').length,
-                          headerFits:document.querySelector('.top-actions').getBoundingClientRect().right<=innerWidth
+                          headerFits:document.querySelector('.top-actions').getBoundingClientRect().right<=innerWidth,
+                          currentVisible:(()=>{
+                            const box=document.querySelector('.pipeline-step.is-current').getBoundingClientRect();
+                            const parent=document.querySelector('.run-pipeline').getBoundingClientRect();
+                            return box.left>=parent.left && box.right<=parent.right;
+                          })()
                         })""")
-                        if layout["overflow"] or not layout["pipeline"] or not layout["headerFits"] or not layout["agents"]:
+                        if layout["overflow"] or not layout["pipeline"] or not layout["headerFits"] or not layout["agents"] or not layout["currentVisible"]:
                             raise AssertionError(f"{theme}/{label}: {layout}")
                         if args.screenshots:
                             args.screenshots.mkdir(parents=True, exist_ok=True)
                             image = devtools.call("Page.captureScreenshot", {"format": "png", "captureBeyondViewport": False})
                             (args.screenshots / f"{label}-{theme}.png").write_bytes(base64.b64decode(image["data"]))
                 print("Desktop/mobile, light/dark: passed. Pipeline visible; no page overflow.")
+                if devtools.errors:
+                    raise AssertionError(str(devtools.errors))
         finally:
             if devtools:
                 try:

@@ -8,6 +8,16 @@ import time
 import uuid
 from pathlib import Path
 
+from core import factory_agent
+
+
+def runtime_agent(params, update=None):
+    for source in (params, update or {}):
+        agent = source.get("agentId") or source.get("_meta", {}).get("github.com/copilot", {}).get("agentId")
+        if isinstance(agent, str) and agent:
+            return agent
+    return "workload-orchestrator"
+
 
 class AgencySession:
     def __init__(self, app, run_id):
@@ -20,6 +30,7 @@ class AgencySession:
         self.close_lock = threading.Lock()
         self.rpc_id = 0
         self.closed = False
+        self.stopping = False
         self.steering = False
         self.journal_path = None
         self.journal_offset = 0
@@ -241,8 +252,7 @@ class AgencySession:
             kind = update.get("sessionUpdate", "update")
             if kind == "agent_thought_chunk":
                 return
-            meta = update.get("_meta", {}).get("github.com/copilot", {})
-            agent = params.get("agentId") or update.get("agentId") or meta.get("agentId") or "workload-orchestrator"
+            agent = runtime_agent(params, update)
             self.app.store.event(self.run_id, "acp." + kind, update, agent)
             if kind == "config_option_update":
                 self.options(update.get("configOptions", []), agent)
@@ -254,7 +264,7 @@ class AgencySession:
             if kind == "agent_message_chunk":
                 self.app.agent_update(self.run_id, agent, status="working")
         elif obj["method"] == "github.com/copilot/sessionEvent":
-            agent = params.get("agentId") or "workload-orchestrator"
+            agent = runtime_agent(params)
             kind = params.get("type", "event")
             self.app.store.event(self.run_id, kind, params.get("data", {}), agent)
             status = "working" if kind == "assistant.turn_start" else "idle"
@@ -265,6 +275,10 @@ class AgencySession:
     def incoming(self, obj):
         try:
             method, params = obj["method"], obj.get("params", {})
+            params = dict(params, agentId=runtime_agent(params))
+            name = factory_agent(self.app.store.get(self.run_id)["agents"], params["agentId"])
+            if name:
+                params["factoryAgent"] = name
             if method == "elicitation/create":
                 request = self.app.store.request(self.run_id, "form", params)
                 result = self.app.wait_answer(request["id"])
@@ -311,7 +325,8 @@ class AgencySession:
             if not self.closed and not any(r["status"] == "pending" for r in self.app.store.requests(self.run_id)):
                 self.app.store.update(self.run_id, status="idle")
         except (ValueError, OSError) as error:
-            self.app.store.event(self.run_id, "runtime.error", {"message": str(error)})
+            kind = "runtime.cancelled" if self.stopping else "runtime.error"
+            self.app.store.event(self.run_id, kind, {"message": str(error)})
             if not self.closed:
                 self.app.store.update(self.run_id, status="failed")
         finally:
@@ -320,6 +335,7 @@ class AgencySession:
     def close(self):
         with self.close_lock:
             stopped = self.closed and (self.process is None or self.process.poll() is not None)
+            self.stopping = True
             self.closed = True
             self.journal_stop.set()
         if self.journal_thread:

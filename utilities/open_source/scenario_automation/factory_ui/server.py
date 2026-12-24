@@ -27,7 +27,14 @@ BRIEF = """
 Run the repository workload-orchestrator with the confirmed inputs below.
 Use the factory-ui MCP tools for UI integration and propagate this instruction
 to every child agent. Use stage to report each actual stage/agent transition.
+For blocked/failed states, always include a concise message with the actual
+reason and any known next step, without secrets or raw logs. Activity ending
+does not resolve a blocker: report working or finished for the SAME agent/stage
+only once it actually recovers or completes. Report errors even if ending idle.
 Use ordinary ask_user for clarifications; the UI renders and answers the forms.
+When blocked on a user decision, use ask_user with the complete question and
+fields; a stage message alone is not an interactive question. This applies to
+generation and execution as well as specification.
 Specgen MUST use review_spec with the COMPLETE CSV, destination, revision and
 assumptions before saving it. That tool waits for an explicit human decision.
 An approved response is the user's approval of that exact draft/destination;
@@ -199,9 +206,11 @@ class Factory:
                 session.connect()
                 session.prompt(BRIEF + json.dumps(agent_inputs(review["inputs"]), ensure_ascii=False, indent=2))
             except (OSError, ValueError, KeyError) as error:
-                self.store.event(run["id"], "runtime.error", {"message": str(error)})
+                cancelled = session.stopping
+                self.store.event(run["id"], "runtime.cancelled" if cancelled else "runtime.error", {"message": str(error)})
                 session.close()
-                self.store.update(run["id"], status="failed")
+                if not cancelled:
+                    self.store.update(run["id"], status="failed")
         threading.Thread(target=begin, daemon=True).start()
         return run
 

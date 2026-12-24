@@ -20,6 +20,7 @@ HEADER = [
 ]
 TERMINAL = {"finished", "failed", "interrupted", "disconnected"}
 MAX_FILE = 8 * 1024 * 1024
+MAX_ATTENTION_MESSAGE = 4000
 csv.field_size_limit(MAX_FILE)
 
 
@@ -48,6 +49,48 @@ def clean(value):
     if isinstance(value, list):
         return [clean(v) for v in value]
     return value
+
+
+def factory_agent(agents, agent):
+    if not isinstance(agent, str) or not agent:
+        return None
+    if agent in AGENTS:
+        return agent
+    name = agents.get(agent, {}).get("name")
+    if name in AGENTS:
+        return name
+    return next((name for name in AGENTS
+                 if agents.get(name, {}).get("runtime_agent_id") == agent), None)
+
+
+def apply_attention(issues, kind, data, agent, stage, at, run_id):
+    if not isinstance(data, dict):
+        return
+    if kind == "stage":
+        agent, stage = data.get("agent") or agent, data.get("stage")
+        if agent not in AGENTS or stage not in STAGES:
+            return
+        key, status = f"{agent}:{stage}", data.get("status")
+        if status in {"working", "finished"}:
+            issues.pop(key, None)
+            return
+        if status not in {"blocked", "failed"}:
+            return
+    elif kind == "runtime.error":
+        key, status, agent = "session", "failed", "workload-orchestrator"
+    else:
+        return
+    message = data.get("message")
+    if not isinstance(message, str) or not message.strip():
+        message = (f"The agent reported {status} without providing a reason."
+                   if kind == "stage" else "The Agency session reported an error without a reason.")
+    previous = issues.get(key, {})
+    issues[key] = {
+        "id": f"{run_id}:{key}", "agent": agent, "stage": stage,
+        "status": status, "message": message[:MAX_ATTENTION_MESSAGE],
+        "truncated": len(message) > MAX_ATTENTION_MESSAGE,
+        "source": kind, "created": previous.get("created", at), "at": at,
+    }
 
 
 def validate_inputs(data, repo, check_profile=True):
@@ -223,6 +266,7 @@ class Store:
             "inputs": inputs, "demo": demo, "status": "starting", "stage": "inputs",
             "agents": {}, "artifacts": [], "device": {}, "usage": None,
             "session_id": None, "approved_spec": None,
+            "attention": {},
         }
         with self.lock:
             self.db.execute("INSERT INTO runs VALUES (?,?)", (run["id"], json.dumps(run)))
@@ -233,9 +277,25 @@ class Store:
     def get(self, run_id):
         with self.lock:
             row = self.db.execute("SELECT doc FROM runs WHERE id=?", (run_id,)).fetchone()
-        if row is None:
-            raise ValueError("Run not found")
-        return json.loads(row[0])
+            if row is None:
+                raise ValueError("Run not found")
+            return self.decode_run(row[0])
+
+    def decode_run(self, doc):
+        run = json.loads(doc)
+        if "attention" not in run:
+            run["attention"] = {}
+            stage = "inputs"
+            for row in self.db.execute(
+                "SELECT kind,data,agent,at FROM events WHERE run_id=? "
+                "AND kind IN ('stage','runtime.error') ORDER BY seq", (run["id"],),
+            ):
+                data = json.loads(row["data"])
+                if row["kind"] == "stage" and data.get("stage") in STAGES:
+                    stage = data["stage"]
+                apply_attention(run["attention"], row["kind"], data, row["agent"],
+                                stage, row["at"], run["id"])
+        return run
 
     def update(self, run_id, **changes):
         with self.lock:
@@ -247,18 +307,25 @@ class Store:
 
     def runs(self):
         with self.lock:
-            return [json.loads(r[0]) for r in self.db.execute(
+            return [self.decode_run(r[0]) for r in self.db.execute(
                 "SELECT doc FROM runs ORDER BY rowid DESC LIMIT 200"
             )]
 
     def event(self, run_id, kind, data, agent=None):
         with self.lock:
+            at, payload = now(), clean(data)
+            run = self.get(run_id) if kind in {"stage", "runtime.error"} else None
             cursor = self.db.execute(
                 "INSERT INTO events(run_id,at,kind,agent,data) VALUES (?,?,?,?,?)",
-                (run_id, now(), kind, agent, json.dumps(clean(data))),
+                (run_id, at, kind, agent, json.dumps(payload)),
             )
+            sequence = cursor.lastrowid
+            if run is not None:
+                apply_attention(run["attention"], kind, payload, agent,
+                                run["stage"], at, run_id)
+                self.db.execute("UPDATE runs SET doc=? WHERE id=?", (json.dumps(run), run_id))
             self.db.commit()
-            return cursor.lastrowid
+            return sequence
 
     def events(self, run_id, after=0):
         with self.lock:

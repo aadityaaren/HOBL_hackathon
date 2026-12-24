@@ -110,3 +110,59 @@
   .spec-secondary{gap:10px}
   .spec-actions{gap:10px}
 }
+
+:root{
+  --status-active:#a9caff;--status-active-bg:#20375c;--status-active-border:#668ed0;
+  --status-success:#9be2bd;--status-success-bg:#19392d;--status-success-border:#4c9870;
+  --status-waiting:#ffda8f;--status-waiting-bg:#42351b;--status-waiting-border:#b7954e;
+  --status-error:#ffbac3;--status-error-bg:#482631;--status-error-border:#c47885;
+  --status-neutral:#c2ccdb;--status-neutral-bg:#232b38;--status-neutral-border:#657185;
+}
+[data-theme=light]{
+  --status-active:#17458e;--status-active-bg:#e1ecff;--status-active-border:#527bb9;
+  --status-success:#155735;--status-success-bg:#e3f4ea;--status-success-border:#5b9673;
+  --status-waiting:#704506;--status-waiting-bg:#fff0cc;--status-waiting-border:#ab822e;
+  --status-error:#922138;--status-error-bg:#ffe6eb;--status-error-border:#b66c7c;
+  --status-neutral:#45536a;--status-neutral-bg:#eef1f6;--status-neutral-border:#8b97a8;
+}
+.tone-active{--tone:var(--status-active);--tone-bg:var(--status-active-bg);--tone-border:var(--status-active-border)}
+.tone-success{--tone:var(--status-success);--tone-bg:var(--status-success-bg);--tone-border:var(--status-success-border)}
+.tone-waiting{--tone:var(--status-waiting);--tone-bg:var(--status-waiting-bg);--tone-border:var(--status-waiting-border)}
+.tone-error{--tone:var(--status-error);--tone-bg:var(--status-error-bg);--tone-border:var(--status-error-border)}
+.tone-neutral{--tone:var(--status-neutral);--tone-bg:var(--status-neutral-bg);--tone-border:var(--status-neutral-border)}
+.badge[class*="tone-"]{color:var(--tone);background:var(--tone-bg);border-color:var(--tone-border)}
+.connection-status .badge{padding:3px 8px;border:1px solid var(--tone-border)}
+.agent-state[class*="tone-"]{color:var(--tone);background:var(--tone-bg);border:1px solid var(--tone-border);border-radius:6px;padding:3px 7px}
+.run-feedback{color:var(--status-error);background:var(--status-error-bg);border-color:var(--status-error-border)}
+.attention-card{color:var(--tone);background:var(--tone-bg);border:1px solid var(--tone-border);border-left-width:4px;border-radius:9px;padding:14px 18px;margin-bottom:16px;min-width:0}
+.attention-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.attention-heading h3{margin:0;font-size:13px;color:inherit;overflow-wrap:anywhere;min-width:0}
+.attention-message{margin:8px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
+.attention-card small{display:block;color:inherit;margin-top:8px}
+#issue-section{margin-bottom:22px}
+#notice{color:var(--status-waiting);background:var(--status-waiting-bg);border-color:var(--status-waiting-border)}
+.run-attention .question-card{border:2px solid var(--status-waiting-border)}
+.run-attention>h2{color:var(--status-waiting)}
+.spec-review:has(.badge.tone-waiting){border-color:var(--status-waiting-border)}
+.nav-item.active{color:var(--status-active);background:var(--status-active-bg);border-color:var(--status-active-border)}
+.run-pipeline{padding:14px}
+.run-pipeline ol{gap:10px}
+.pipeline-step{align-items:flex-start;gap:10px;padding:14px 12px;border:1px solid var(--tone-border);border-radius:9px;color:var(--tone);background:var(--panel);white-space:normal}
+.pipeline-step:not(:last-child)::after{display:none}
+.pipeline-step.is-current{background:var(--tone-bg);border:2px solid var(--tone-border);padding:13px 11px;box-shadow:inset 0 3px 0 var(--tone-border);color:var(--tone)}
+.pipeline-step .step-number{background:var(--tone-bg);border-color:var(--tone-border);color:var(--tone);margin-top:2px}
+.pipeline-step.is-current .step-number{background:var(--tone);border-color:var(--tone);color:var(--tone-bg);font-weight:750}
+.step-content{display:flex;flex-direction:column;min-width:0;gap:4px}
+.step-content strong{font-size:13px;color:var(--text);font-weight:650}
+.step-state{font-size:11px;font-weight:650;text-transform:capitalize}
+.step-time,.step-wait{font-size:11px;font-weight:500;line-height:1.6;font-variant-numeric:tabular-nums}
+.step-time{color:var(--text)}
+.step-wait{color:var(--status-waiting)}
+@media(max-width:1250px){
+  .run-pipeline ol{grid-template-columns:repeat(5,minmax(170px,1fr))}
+}
+@media(max-width:850px){
+  .run-pipeline{padding:10px}
+  .pipeline-step{min-height:112px}
+  .connection-status .badge{padding:2px 5px}
+}

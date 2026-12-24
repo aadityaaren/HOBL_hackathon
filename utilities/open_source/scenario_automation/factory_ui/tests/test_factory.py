@@ -278,6 +278,112 @@ class MetricsAndStoreTests(Fixture):
         self.assertCountEqual(decisions, ["accepted", "stale"])
 
 
+class AttentionTests(Fixture):
+    def test_named_stage_reason_survives_idle_activity_and_child_completion(self):
+        run = self.run_record()
+        for agent, stage in zip(AGENTS, ("specification", "specification", "generation", "execution")):
+            with self.subTest(agent=agent):
+                reason = f"{agent}: required infrastructure is unavailable"
+                self.app.bridge(run["id"], "stage", {
+                    "stage": stage, "agent": agent, "status": "blocked", "message": reason,
+                })
+                self.app.store.update(run["id"], status="idle")
+                session = AgencySession(self.app, run["id"])
+                session.subagent_event({"type": "subagent.started", "agentId": "child-" + agent,
+                                        "data": {"agentName": agent}})
+                session.notification({"method": "session/update", "params": {
+                    "agentId": "child-" + agent, "update": {
+                        "sessionUpdate": "agent_message_chunk", "content": {"text": "ordinary activity"},
+                    },
+                }})
+                session.subagent_event({"type": "subagent.completed", "agentId": "child-" + agent, "data": {}})
+                self.app.agent_update(run["id"], agent, status="idle")
+                current = self.app.store.get(run["id"])
+                self.assertEqual(current["status"], "idle")
+                self.assertEqual(current["attention"][f"{agent}:{stage}"]["message"], reason)
+        self.assertEqual(len(current["attention"]), 4)
+        other = self.run_record()
+        self.assertEqual(other["attention"], {})
+
+    def test_issue_updates_and_only_same_scope_reports_resolve_it(self):
+        run = self.run_record()
+        report = {"stage": "specification", "agent": "specgen", "status": "blocked", "message": "Need a path"}
+        self.app.bridge(run["id"], "stage", report)
+        first = self.app.store.get(run["id"])["attention"]["specgen:specification"]
+        self.app.bridge(run["id"], "stage", report | {"status": "failed", "message": "Path is inaccessible"})
+        issues = self.app.store.get(run["id"])["attention"]
+        self.assertEqual(len(issues), 1)
+        self.assertEqual(issues["specgen:specification"]["id"], first["id"])
+        self.assertEqual(issues["specgen:specification"]["status"], "failed")
+        for different in ({"agent": "workload-orchestrator"}, {"stage": "results"}):
+            self.app.bridge(run["id"], "stage", report | different | {"status": "finished"})
+            self.assertTrue(self.app.store.get(run["id"])["attention"])
+        question = self.app.store.request(run["id"], "form", {"message": "Choose a path"})
+        self.app.answer(question["id"], {"action": "accept", "content": {"answer": "chosen"}})
+        self.assertTrue(self.app.store.get(run["id"])["attention"])
+        self.app.bridge(run["id"], "stage", report | {"status": "working"})
+        self.assertFalse(self.app.store.get(run["id"])["attention"])
+        self.app.bridge(run["id"], "stage", report)
+        self.app.bridge(run["id"], "stage", report | {"status": "finished"})
+        self.assertFalse(self.app.store.get(run["id"])["attention"])
+
+    def test_missing_reason_bounded_messages_and_no_log_inference(self):
+        run = self.run_record()
+        for kind in ("log", "acp.tool_call_update", "message"):
+            self.app.store.event(run["id"], kind, {"message": "ERROR blocked failed", "status": "failed"}, "specgen")
+        self.app.store.event(run["id"], "stage", {
+            "agent": "unrelated-agent", "stage": "execution", "status": "failed", "message": "Not factory coverage",
+        })
+        self.assertFalse(self.app.store.get(run["id"])["attention"])
+        report = {"stage": "execution", "agent": "workload-execute", "status": "blocked"}
+        self.app.bridge(run["id"], "stage", report)
+        issue = self.app.store.get(run["id"])["attention"]["workload-execute:execution"]
+        self.assertIn("without providing a reason", issue["message"])
+        self.app.bridge(run["id"], "stage", report | {"message": "<img onerror=alert(1)>" + "x" * 4100})
+        issue = self.app.store.get(run["id"])["attention"]["workload-execute:execution"]
+        self.assertEqual(len(issue["message"]), 4000)
+        self.assertTrue(issue["truncated"])
+        self.assertTrue(issue["message"].startswith("<img"))
+        self.app.store.event(run["id"], "runtime.error", {"message": "ACP connection failed"})
+        issue = self.app.store.get(run["id"])["attention"]["session"]
+        self.assertEqual(issue["message"], "ACP connection failed")
+        self.assertEqual(issue["source"], "runtime.error")
+
+    def test_legacy_reconstruction_long_history_and_host_restart(self):
+        run = self.run_record()
+        reports = [
+            {"stage": "specification", "agent": "specgen", "status": "blocked", "message": "Old issue"},
+            {"stage": "specification", "agent": "specgen", "status": "finished"},
+            {"stage": "execution", "agent": "workload-execute", "status": "blocked", "message": "HOBLweb Poke is missing"},
+        ]
+        for report in reports:
+            self.app.bridge(run["id"], "stage", report)
+        with self.app.store.lock:
+            doc = self.app.store.get(run["id"])
+            doc.pop("attention")
+            self.app.store.db.execute("UPDATE runs SET doc=? WHERE id=?", (json.dumps(doc), run["id"]))
+            self.app.store.db.executemany(
+                "INSERT INTO events(run_id,at,kind,data) VALUES (?,?,?,?)",
+                [(run["id"], run["created"], "log", '{"message":"noise"}')] * 2100,
+            )
+            self.app.store.db.commit()
+        expected = self.app.store.get(run["id"])["attention"]
+        self.assertEqual(list(expected), ["workload-execute:execution"])
+        self.assertEqual(expected["workload-execute:execution"]["message"], "HOBLweb Poke is missing")
+        self.assertEqual(self.app.store.runs()[0]["attention"], expected)
+        self.app.close()
+        self.app.store.close()
+        restarted = Factory(self.repo, self.root / "data", demo_only=True)
+        try:
+            restored = restarted.store.get(run["id"])
+            self.assertEqual(restored["status"], "disconnected")
+            self.assertEqual(restored["attention"], expected)
+            self.assertEqual(len(restarted.store.events(run["id"])), 200)
+        finally:
+            restarted.close()
+            restarted.store.close()
+
+
 class TransportTests(Fixture):
     def test_acp_form_and_permission_response_routing(self):
         run = self.run_record()
@@ -291,6 +397,50 @@ class TransportTests(Fixture):
         with patch.object(self.app, "wait_answer", return_value={"action": "accept", "optionId": "allow_once"}):
             session.incoming({"id": 42, "method": "session/request_permission", "params": {}})
         self.assertEqual(outgoing[-1]["result"]["outcome"]["optionId"], "allow_once")
+
+    def test_named_child_questions_keep_transport_identity(self):
+        run = self.run_record()
+        session = AgencySession(self.app, run["id"])
+        outgoing = []
+        session.send = outgoing.append
+        for index, name in enumerate(AGENTS, 50):
+            child = f"child-{index}"
+            session.subagent_event({"type": "subagent.started", "agentId": child,
+                                    "data": {"agentName": name}})
+            for method in ("elicitation/create", "session/request_permission"):
+                with patch.object(self.app, "wait_answer", return_value={
+                    "action": "accept", "content": {"answer": "yes"}, "optionId": "allow_once",
+                }):
+                    session.incoming({"id": index, "method": method, "params": {
+                        "_meta": {"github.com/copilot": {"agentId": child}},
+                        "message": "A decision is required",
+                    }})
+                request = self.app.store.requests(run["id"])[-1]
+                self.assertEqual(request["origin"], child)
+                self.assertEqual(request["data"]["factoryAgent"], name)
+                self.assertEqual(outgoing[-1]["id"], index)
+                self.assertIn("result", outgoing[-1])
+
+    def test_explicit_stop_is_not_reported_as_a_session_failure(self):
+        for stop in (False, True):
+            with self.subTest(stop=stop):
+                run = self.run_record()
+                session = AgencySession(self.app, run["id"])
+                def disconnect(*args, **kwargs):
+                    if stop:
+                        session.close()
+                    raise ValueError("Agency connection closed")
+                session.turn_lock.acquire()
+                with patch.object(session, "call", side_effect=disconnect):
+                    session._prompt("Fixture only; no Agency launched")
+                current = self.app.store.get(run["id"])
+                if stop:
+                    self.assertEqual(current["status"], "interrupted")
+                    self.assertEqual(current["attention"], {})
+                    self.assertEqual(self.app.store.events(run["id"])[-1]["kind"], "runtime.cancelled")
+                else:
+                    self.assertEqual(current["status"], "failed")
+                    self.assertEqual(current["attention"]["session"]["message"], "Agency connection closed")
 
     def test_hidden_thoughts_omitted_and_effective_model_reported(self):
         run = self.run_record()

@@ -5,7 +5,187 @@ const state = {
   health: null, runs: [], run: null, requests: [], events: [], cursor: 0,
   view: "runs", metrics: null, starting: false, startRequest: null, submittedAnswers: new Set(),
   questionKey: null, specKey: "", polling: false, inputEpoch: 0, resultsEpoch: 0, selectionEpoch: 0,
+  timingEvents: [], historyComplete: false, pipelineKey: "", pipelineFocus: "",
+  attentionKey: "",
 };
+const STAGES = [["inputs", "Inputs"], ["specification", "Specification"], ["generation", "Generation"], ["execution", "Execution"], ["results", "Results"]];
+const FACTORY_AGENTS = ["workload-orchestrator", "specgen", "workloadgen", "workload-execute"];
+
+function runIssues(run) {
+  return Object.values(run.attention || {}).filter(issue => FACTORY_AGENTS.includes(issue.agent) && ["blocked", "failed"].includes(issue.status));
+}
+function issueStatus(issues) {
+  return issues.some(issue => issue.status === "failed") ? "failed" : issues.length ? "blocked" : null;
+}
+function runStatus(run) {
+  if (["failed", "disconnected", "interrupted"].includes(run.status)) return run.status;
+  const issues = runIssues(run), status = issueStatus(issues);
+  return status === "failed" ? status : ["needs_input", "awaiting_approval"].includes(run.status) ? run.status : status || run.status;
+}
+function canonicalAgent(run, id) {
+  if (FACTORY_AGENTS.includes(id)) return id;
+  const name = run.agents?.[id]?.name;
+  return FACTORY_AGENTS.includes(name) ? name : FACTORY_AGENTS.find(name => run.agents?.[name]?.runtime_agent_id === id) || id;
+}
+function questionAgent(q) {
+  return q.data?.factoryAgent || canonicalAgent(state.run, q.origin);
+}
+
+function statusTone(value) {
+  const status = String(value || "").toLowerCase().replaceAll("_", " ");
+  if (["failed", "disconnected", "interrupted", "error"].includes(status)) return "error";
+  if (["needs input", "awaiting approval", "blocked", "waiting for user", "waiting for you", "changes requested", "approval required"].includes(status)) return "waiting";
+  if (["finished", "approved", "completed"].includes(status)) return "success";
+  if (["working", "starting", "queued", "connected", "ready", "waiting for child", "checking"].includes(status)) return "active";
+  return "neutral";
+}
+
+function timingEvent(event) {
+  if (event.kind === "stage") return {...event, data: {stage: event.data.stage, status: event.data.status}};
+  if (["inputs.confirmed", "prompt.completed", "user.message", "runtime.error"].includes(event.kind)) return {...event, data: {}};
+  if (["request.created", "request.answered"].includes(event.kind)) return {...event, data: {id: event.data.id}};
+  return null;
+}
+
+function stageTiming(run, events, requests, clock = Date.now()) {
+  const time = value => {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  };
+  const stages = Object.fromEntries(STAGES.map(([id]) => [id, {elapsed: 0, waiting: 0, visited: false, status: "not_started", partial: false}]));
+  const waits = new Map(), intervals = [];
+  let current = null, start = null, stopped = false;
+  const close = end => {
+    if (current && start != null && end >= start) intervals.push({stage: current, start, end});
+    start = null;
+  };
+  const created = time(run.created);
+  if (created != null) {
+    current = "inputs"; start = created;
+    stages.inputs.visited = true; stages.inputs.status = "working";
+  }
+  const ordered = events.map(e => ({...e, time: time(e.at)})).filter(e => e.time != null);
+  for (const e of ordered) {
+    const d = e.data;
+    if (e.kind === "stage" && stages[d.stage]) {
+      if (current !== d.stage) {
+        close(e.time);
+        if (current && stages[current].status === "working") stages[current].status = "ended";
+        current = d.stage; start = e.time;
+      } else if (start == null && d.status === "working") start = e.time;
+      stages[current].visited = true;
+      stages[current].status = d.status;
+      stopped = false;
+      if (["finished", "failed"].includes(d.status)) close(e.time);
+    } else if (e.kind === "request.created") {
+      waits.set(d.id, {start: e.time, end: null});
+    } else if (e.kind === "request.answered") {
+      if (waits.has(d.id)) waits.get(d.id).end = e.time;
+    } else if (e.kind === "runtime.error") {
+      close(e.time); stopped = true;
+    } else if (e.kind === "user.message" && current && start == null && !stopped) {
+      start = e.time;
+    }
+  }
+  for (const q of requests) {
+    if (!waits.has(q.id) && time(q.created) != null) {
+      waits.set(q.id, {start: time(q.created), end: q.status === "pending" ? null : time(q.updated)});
+      if (q.status !== "pending" && !q.updated) Object.values(stages).forEach(s => { s.partial = true; });
+    }
+  }
+  const terminal = ["finished", "failed", "interrupted", "disconnected"].includes(run.status);
+  const settled = run.status === "idle" && !requests.some(q => q.status === "pending");
+  if (start != null) {
+    let end = clock;
+    if (terminal || settled) {
+      const completion = ordered.filter(e => ["runtime.error", "prompt.completed"].includes(e.kind) && e.time >= start).at(-1);
+      end = completion?.time ?? time(run.updated);
+      if (!completion && current) stages[current].partial = true;
+    }
+    if (end != null) close(Math.min(clock, end));
+  }
+  const merged = [];
+  for (const w of [...waits.values()].sort((a, b) => a.start - b.start)) {
+    const end = Math.min(clock, w.end ?? clock);
+    if (end < w.start) continue;
+    const last = merged.at(-1);
+    if (last && last.end >= w.start) last.end = Math.max(last.end, end);
+    else merged.push({start: w.start, end});
+  }
+  for (const interval of intervals) {
+    const s = stages[interval.stage];
+    const waiting = merged.reduce((sum, w) => sum + Math.max(0, Math.min(interval.end, w.end) - Math.max(interval.start, w.start)), 0);
+    s.waiting += waiting;
+    s.elapsed += interval.end - interval.start - waiting;
+  }
+  // The reported stage may have no start event in older or fixture histories.
+  if (stages[run.stage] && current !== run.stage) {
+    if (current) stages[current].partial = true;
+    stages[run.stage].partial = true;
+  }
+  return stages;
+}
+
+function duration(milliseconds) {
+  const seconds = Math.max(0, Math.floor(milliseconds / 1000));
+  const h = Math.floor(seconds / 3600), m = Math.floor(seconds % 3600 / 60), s = seconds % 60;
+  return h ? `${h}h ${String(m).padStart(2, "0")}m ${String(s).padStart(2, "0")}s`
+    : `${m}m ${String(s).padStart(2, "0")}s`;
+}
+
+function renderPipeline() {
+  if (!state.run?.inputs) return;
+  const r = state.run, timing = stageTiming(r, state.timingEvents, state.requests);
+  const pending = state.requests.some(q => q.status === "pending");
+  const labels = STAGES.map(([id]) => {
+    const s = timing[id];
+    const issue = issueStatus(runIssues(r).filter(issue => issue.stage === id));
+    if (issue) return issue;
+    if (id === r.stage) {
+      if (["failed", "disconnected", "interrupted"].includes(r.status)) return r.status;
+      if (s.status === "failed") return "failed";
+      if (pending) return "waiting for you";
+      if (s.status === "finished" || r.status === "finished") return "finished";
+      if (s.status === "blocked" || r.status === "blocked") return "blocked";
+      return r.status === "idle" ? "idle" : "working";
+    }
+    return s.partial && s.status === "working" ? "not_reported" : s.status;
+  });
+  const key = JSON.stringify([r.id, r.stage, labels]);
+  if (key !== state.pipelineKey) {
+    state.pipelineKey = key;
+    $("pipeline").replaceChildren(...STAGES.map(([id, title], index) => {
+      const label = labels[index], tone = statusTone(label), current = r.stage === id;
+      return node("li", {
+        class: `pipeline-step tone-${tone} ${current ? "is-current" : ""}`,
+        "aria-current": current ? "step" : null, "data-stage": id,
+      }, node("span", {class: "step-number", "aria-hidden": "true"}, label === "finished" ? "\u2713" : index + 1),
+      node("div", {class: "step-content"}, node("strong", {}, title),
+        node("span", {class: "step-state"}, `${current ? "Current \u00b7 " : ""}${label.replaceAll("_", " ")}`),
+        node("span", {class: "step-time", "data-stage-time": id}),
+        node("span", {class: "step-wait", "data-stage-wait": id})));
+    }));
+  }
+  const focus = `${r.id}:${r.stage}`;
+  if (state.pipelineFocus !== focus && !$("view-workspace").hidden) {
+    const active = document.querySelector('.pipeline-step[aria-current="step"]');
+    const container = $("pipeline").parentElement;
+    if (active) {
+      const box = active.getBoundingClientRect(), viewport = container.getBoundingClientRect();
+      container.scrollLeft += box.left - viewport.left - 14;
+    }
+    state.pipelineFocus = focus;
+  }
+  for (const [id] of STAGES) {
+    const s = timing[id], available = state.historyComplete && s.visited && !s.partial;
+    const elapsed = document.querySelector(`[data-stage-time="${id}"]`);
+    const wait = document.querySelector(`[data-stage-wait="${id}"]`);
+    elapsed.textContent = !state.historyComplete ? "Loading timing..." : available ? `Elapsed ${duration(s.elapsed)}` : s.visited || id === r.stage ? "Timing unavailable" : "\u2014";
+    elapsed.title = "Wall-clock stage time excluding explicit questions and approval waits; not model compute time.";
+    wait.textContent = available && (s.waiting > 0 || (id === r.stage && pending)) ? `Waiting for you ${duration(s.waiting)}` : "";
+    wait.hidden = !wait.textContent;
+  }
+}
 
 function node(tag, attrs = {}, ...children) {
   const element = document.createElement(tag);
@@ -38,7 +218,7 @@ async function api(path, body) {
   return result;
 }
 function badge(text) {
-  return node("span", {class: `badge ${String(text).replace(/[^a-z_]/g, "")}`}, text.replaceAll("_", " "));
+  return node("span", {class: `badge tone-${statusTone(text)} ${String(text).replace(/[^a-z_]/g, "")}`}, text.replaceAll("_", " "));
 }
 function formatTime(value) { return value ? new Date(value).toLocaleString() : "Not reported"; }
 function definition(items) {
@@ -61,6 +241,7 @@ function setView(view) {
   document.querySelectorAll("[data-view]").forEach(b => b.classList.toggle("active", b.dataset.view === view));
   $("breadcrumb").textContent = {runs: "Runs", new: "New run", workspace: "Run workspace", results: "Results analysis", settings: "Environment"}[view];
   if (view === "results") safe(loadResults);
+  if (view === "workspace") renderPipeline();
 }
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;
@@ -97,7 +278,7 @@ async function refreshRuns() {
   state.runs = await api("/api/runs");
   $("run-count").textContent = state.runs.length;
   const running = state.runs.filter(r => ["working", "starting"].includes(r.status)).length;
-  const attention = state.runs.filter(r => ["needs_input", "awaiting_approval", "failed", "disconnected"].includes(r.status)).length;
+  const attention = state.runs.filter(r => ["needs_input", "awaiting_approval", "blocked", "failed", "disconnected", "interrupted"].includes(runStatus(r))).length;
   $("overview").replaceChildren(...[
     ["Factory runs", state.runs.length], ["Agent working", running],
     ["Need attention", attention], ["Fixture runs", state.runs.filter(r => r.demo).length],
@@ -110,13 +291,13 @@ async function refreshRuns() {
 }
 function renderRuns() {
   const filter = $("run-filter").value.toLowerCase();
-  const runs = state.runs.filter(r => `${r.inputs.workload_name} ${r.inputs.profile} ${r.status}`.toLowerCase().includes(filter));
+  const runs = state.runs.filter(r => `${r.inputs.workload_name} ${r.inputs.profile} ${runStatus(r)}`.toLowerCase().includes(filter));
   $("runs-list").replaceChildren(runs.length ? table(
     ["Workload", "DUT profile", "Agent / stage", "Status", "Mode", "Started", ""],
     runs.map(r => [
       node("strong", {}, r.inputs.workload_name, r.demo ? " [FIXTURE]" : ""), r.inputs.profile,
       `${Object.entries(r.agents).filter(([, a]) => a.status === "working").map(([a]) => a).join(", ") || "No active agent"} / ${r.stage}`,
-      badge(r.status), r.inputs.execution_mode, formatTime(r.created),
+      badge(runStatus(r)), r.inputs.execution_mode, formatTime(r.created),
       button("Open run", () => selectRun(r.id)),
     ]),
   ) : empty("Your control room is ready", "Create a factory run, or explore the safe fixture flow."));
@@ -126,7 +307,8 @@ async function selectRun(id, workspace = true) {
   while (state.polling) await new Promise(resolve => setTimeout(resolve, 10));
   if (selection !== state.selectionEpoch) return;
   state.run = {id}; state.events = []; state.cursor = 0;
-  state.questionKey = null; state.specKey = "";
+  state.timingEvents = []; state.historyComplete = false; state.pipelineKey = ""; state.pipelineFocus = "";
+  state.questionKey = null; state.specKey = ""; state.attentionKey = "";
   localStorage.setItem("factoryRun", id);
   await updateRun();
   if (selection !== state.selectionEpoch) return;
@@ -137,11 +319,16 @@ async function updateRun() {
   state.polling = true;
   const id = state.run.id;
   try {
-    const data = await api(`/api/run?id=${encodeURIComponent(id)}&after=${state.cursor}`);
-    if (state.run?.id !== id) return;
-    state.run = data.run; state.requests = data.requests;
-    state.events.push(...data.events);
-    if (data.events.length) state.cursor = data.events.at(-1).seq;
+    for (let page = 0; page < 10; page++) {
+      const data = await api(`/api/run?id=${encodeURIComponent(id)}&after=${state.cursor}`);
+      if (state.run?.id !== id) return;
+      state.run = data.run; state.requests = data.requests;
+      state.events.push(...data.events);
+      state.timingEvents.push(...data.events.map(timingEvent).filter(Boolean));
+      if (data.events.length) state.cursor = data.events.at(-1).seq;
+      state.historyComplete = data.events.length < 200;
+      if (state.historyComplete) break;
+    }
     if (state.events.length > 2000) state.events.splice(0, state.events.length - 2000);
     renderWorkspace();
   } finally { state.polling = false; }
@@ -149,34 +336,40 @@ async function updateRun() {
 
 function renderWorkspace() {
   const r = state.run;
+  const issues = runIssues(r);
   $("run-title").textContent = r.inputs.workload_name;
   $("run-label").textContent = r.demo ? "DEMO RUN" : "FACTORY RUN";
   $("run-subtitle").textContent = `${r.inputs.profile} / ${r.inputs.run_type} / ${r.inputs.execution_mode}`;
-  $("run-status").replaceChildren(badge(r.status));
+  $("run-status").replaceChildren(badge(runStatus(r)));
   $("stop").hidden = r.demo || ["interrupted", "disconnected", "failed"].includes(r.status);
-  const stages = [["inputs", "Inputs"], ["specification", "Specification"], ["generation", "Generation"], ["execution", "Execution"], ["results", "Results"]];
-  $("pipeline").replaceChildren(...stages.map(([id, title], index) => node("li", {
-    class: `pipeline-step ${r.stage === id ? "is-current" : ""}`, "aria-current": r.stage === id ? "step" : null,
-  }, node("span", {class: "step-number", "aria-hidden": "true"}, index + 1), node("span", {}, title))));
+  renderPipeline();
+  renderAttention(r, issues);
   const pending = state.requests.filter(q => q.status === "pending" && q.kind !== "spec");
-  const waiting = new Set(pending.map(q => q.origin));
+  const waiting = new Set(pending.flatMap(q => [q.origin, questionAgent(q)]));
+  const agentStatus = (name, agent) => issueStatus(issues.filter(issue => issue.agent === canonicalAgent(r, name)))
+    || (waiting.has(name) || waiting.has(agent.name) ? "waiting for you" : agent.status);
   const activeStates = new Set(["starting", "queued", "working", "blocked", "waiting for child", "waiting for user", "needs input", "awaiting approval"]);
   const terminal = ["finished", "failed", "interrupted", "disconnected"].includes(r.status);
   let active = terminal ? [] : Object.entries(r.agents).filter(([name, a]) =>
-    waiting.has(name) || activeStates.has(String(a.status || "").replaceAll("_", " ")));
+    waiting.has(name) || waiting.has(a.name) || issueStatus(issues.filter(issue => issue.agent === canonicalAgent(r, name)))
+      || activeStates.has(String(a.status || "").replaceAll("_", " ")));
   const runtimeNames = new Set(active.map(([, a]) => a.name).filter(Boolean));
-  active = active.filter(([name]) => !runtimeNames.has(name) || waiting.has(name));
+  active = active.filter(([name]) => !runtimeNames.has(name));
   $("agent-section").hidden = !active.length;
   $("agent-list").replaceChildren(...active.map(([name, a]) => node("article", {
     class: "agent-card", "data-agent": name, title: `${name} / Last reported ${formatTime(a.updated)}`,
   }, node("div", {class: "agent-identity"}, node("strong", {}, a.name || agentName(name)),
     node("span", {class: "agent-model"}, a.model || "Model not reported")),
-  node("span", {class: "agent-state"}, waiting.has(name) ? "Waiting for you" : (a.status || "Unknown").replaceAll("_", " ")))));
+  node("span", {class: `agent-state tone-${statusTone(agentStatus(name, a))}`}, (agentStatus(name, a) || "Unknown").replaceAll("_", " ")))));
   $("question-section").hidden = !pending.length;
   const qkey = pending.map(q => q.id).join(",");
   if (qkey !== state.questionKey) {
     state.questionKey = qkey;
     $("questions").replaceChildren(...pending.map(questionCard));
+  }
+  for (const q of pending) {
+    const heading = document.querySelector(`[data-request="${CSS.escape(q.id)}"] .eyebrow`);
+    if (heading) heading.textContent = `INPUT REQUIRED / ${agentName(questionAgent(q) || "Agent")}`;
   }
   const specs = state.requests.filter(q => q.kind === "spec");
   const skey = specs.map(q => q.id + q.status).join(",") + JSON.stringify(r.approved_spec);
@@ -185,15 +378,35 @@ function renderWorkspace() {
     renderSpec(specs.at(-1));
   }
   const feedback = $("run-feedback");
-  feedback.hidden = !["failed", "disconnected", "interrupted"].includes(r.status);
-  const error = state.events.filter(e => e.kind === "runtime.error").at(-1);
+  feedback.hidden = !["disconnected", "interrupted"].includes(r.status) && !(r.status === "failed" && !issues.length);
   feedback.textContent = r.status === "interrupted" ? "Agent session stopped. Remote work and schedules were not cancelled."
-    : error?.data.message || (r.status === "disconnected" ? "Agency disconnected. Work has not been restarted." : "The agent session failed. Check the Environment page before starting another run.");
+    : r.status === "disconnected" ? "Agency disconnected. Work has not been restarted."
+    : "The agent session failed without reporting a reason. Check the Environment page before starting another run.";
   const needsSpec = specs.at(-1)?.status === "pending";
-  $("run-calm").hidden = pending.length > 0 || needsSpec || !feedback.hidden;
+  $("run-calm").hidden = issues.length > 0 || pending.length > 0 || needsSpec || !feedback.hidden;
   $("run-calm").textContent = r.status === "finished" ? "Agent work finished."
     : r.status === "idle" ? "Agent idle. No question is waiting for your answer."
     : "No action needed. Questions and spec approval will appear here.";
+}
+
+function renderAttention(run, issues) {
+  const section = $("issue-section");
+  section.hidden = !issues.length;
+  const key = JSON.stringify([run.id, issues]);
+  if (key === state.attentionKey) return;
+  state.attentionKey = key;
+  $("issues").replaceChildren(...issues.map(issue => {
+    const message = String(issue.message || `The agent reported ${issue.status} without providing a reason.`);
+    const stage = STAGES.find(([id]) => id === issue.stage)?.[1] || "Stage not reported";
+    return node("article", {
+      class: `attention-card tone-${statusTone(issue.status)}`, "data-issue": issue.id,
+      title: `Reported ${formatTime(issue.at)}`,
+    }, node("div", {class: "attention-heading"},
+      node("h3", {}, `${issue.source === "runtime.error" ? "Agency session" : agentName(issue.agent)} / ${stage}`),
+      badge(issue.status)),
+    node("p", {class: "attention-message"}, message.slice(0, 4000)),
+    issue.truncated || message.length > 4000 ? node("small", {}, "Message truncated; full report retained in diagnostics.") : null);
+  }));
 }
 
 function agentName(name) {
@@ -224,7 +437,7 @@ function fieldControl(name, schema, value) {
 
 function questionCard(q) {
   const card = node("section", {class: "question-card", "data-request": q.id});
-  card.append(node("div", {class: "eyebrow"}, `INPUT REQUIRED / ${agentName(q.origin || "Agent")}`));
+  card.append(node("div", {class: "eyebrow"}, `INPUT REQUIRED / ${agentName(questionAgent(q) || "Agent")}`));
   if (q.kind === "permission") {
     card.append(node("h3", {}, q.data.toolCall?.title || "Tool permission requested"),
       node("details", {}, node("summary", {}, "Requested action details"), node("pre", {}, JSON.stringify(q.data.toolCall || {}, null, 2))));
@@ -534,6 +747,11 @@ async function start() {
   if (selected && state.runs.some(r => r.id === selected)) await selectRun(selected, false);
   setView(fragment.get("view") === "results" ? "results" : state.run ? "workspace" : "runs");
   setInterval(() => safe(async () => { await updateRun(); }), 1200);
+  setInterval(() => { if (state.view === "workspace") renderPipeline(); }, 1000);
+  window.addEventListener("resize", () => {
+    state.pipelineFocus = "";
+    if (state.view === "workspace") renderPipeline();
+  });
   setInterval(() => safe(async () => { await health(); await refreshRuns(); }), 12000);
 }
 safe(start);
