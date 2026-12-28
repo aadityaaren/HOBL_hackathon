@@ -166,3 +166,15 @@
   .pipeline-step{min-height:112px}
   .connection-status .badge{padding:2px 5px}
 }
+.analysis-download{color:var(--accent);overflow-wrap:anywhere}
+.percentile-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,380px),1fr));gap:18px;margin:18px 0}
+.percentile-card{border:1px solid var(--border);border-radius:9px;padding:16px;background:var(--bg);min-width:0}
+.percentile-card h3{overflow-wrap:anywhere}
+.percentile-card svg{display:block;width:100%;height:auto}
+.percentile-card svg text{fill:var(--text);font-size:10px;font-variant-numeric:tabular-nums}
+.plot-grid{stroke:var(--border);stroke-dasharray:3 3}
+.plot-curve{stroke:var(--accent);stroke-width:2}
+.plot-observation{fill:var(--accent);opacity:.6}
+.plot-outlier{fill:var(--red)}
+.plot-marker{fill:var(--green);stroke:var(--text);stroke-width:1}
+#executed-result,#result-analysis{overflow-wrap:anywhere}

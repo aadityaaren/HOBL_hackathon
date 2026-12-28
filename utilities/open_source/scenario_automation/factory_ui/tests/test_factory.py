@@ -17,6 +17,7 @@ import bridge
 from agency import AgencySession
 from core import AGENTS, HEADER, Store, identity, parse_metrics, parse_spec, validate_inputs
 from server import Factory, agent_inputs, build_server
+from analysis import load_helper, present_report, read_report
 
 
 def spec(text='Type literal text "a,\r\nb  "'):
@@ -524,8 +525,201 @@ class TransportTests(Fixture):
     def test_bridge_tool_contract(self):
         self.assertEqual(bridge.handle({"method": "initialize", "params": {"protocolVersion": "x"}})["protocolVersion"], "x")
         tools = bridge.handle({"method": "tools/list"})["tools"]
-        self.assertEqual({t["name"] for t in tools}, {"stage", "review_spec", "artifact", "device"})
+        self.assertEqual({t["name"] for t in tools}, {
+            "stage", "review_spec", "artifact", "device", "execution_result", "analysis_report",
+        })
         self.assertIn("csv", next(t for t in tools if t["name"] == "review_spec")["inputSchema"]["required"])
+
+
+class AnalysisTests(Fixture):
+    def executed_result(self, **overrides):
+        run = self.run_record(execution_mode="run_now", iterations=6)
+        folder = self.repo / "results" / run["id"]
+        folder.mkdir(parents=True)
+        for number in range(6):
+            directory = folder / f"sample_workload_{number:03d}"
+            directory.mkdir()
+            (directory / "hobl.log").write_text(
+                "Override - global : dashboard_plan_id = 41\n"
+                "Override - global : dashboard_scenario_id = 51\n"
+                "Override - global : iterations = 6\n"
+                "Override - global : tools = perf_utc\n", encoding="utf-8")
+            (directory / "run_info.csv").write_text("Scenario,sample_workload\n", encoding="utf-8")
+            (directory / ".PASS").touch()
+        arguments = {
+            "workload": "sample_workload", "profile": "explicit_dut", "plan_id": 41,
+            "scenario_id": 51, "iterations": 6, "completed_iterations": 6,
+            "status": "pass", "tools": ["perf_utc"], "result_dir": str(folder), "source": "canonical monitor",
+        } | overrides
+        result = self.app.bridge(run["id"], "execution_result", arguments)
+        return run, result
+
+    def finish_stages(self, run):
+        for stage in ("execution", "results"):
+            self.app.bridge(run["id"], "stage", {
+                "agent": "workload-execute", "stage": stage, "status": "finished",
+            })
+
+    def report(self, result):
+        import hashlib
+
+        helper = load_helper()
+        folder = Path(result["result_dir"])
+        outputs = {key: folder / f"analysis.{extension}" for key, extension in (
+            ("excel", "xlsx"), ("powerpoint", "pptx"), ("manifest", "json"))}
+        for key in ("excel", "powerpoint"):
+            outputs[key].write_bytes(b"Fixture report - no Office application used")
+        sources = {str(p): hashlib.sha256(p.read_bytes()).hexdigest()
+                   for p in folder.glob("*/*") if p.is_file()}
+        context = {
+            "workload": result["workload"], "profile": result["profile"],
+            "planId": result["plan_id"], "scenarioId": result["scenario_id"],
+            "iterations": result["iterations"], "deviceName": "",
+            "measurementSettings": {"global:tools": "perf_utc"},
+            "powerCalculationScript": "", "powerCalculationSha256": None,
+            "analyzerSha256": "0" * 64, "sources": sources,
+        }
+        metrics = [
+            helper.metric_record(helper.Metric("Performance metrics", "Office-Word-Boot v2", "ms", [1, 2, 3, 4, 5, 6])),
+            helper.metric_record(helper.Metric("Performance metrics", "Teams FPS", "fps", [30] * 6)),
+        ]
+        report = helper.result_record("analysis", context)
+        report.update({
+            "status": "pass", "workloadStatus": "pass", "tools": ["perf_utc"],
+            "counts": {"requested": 6, "completed": 6, "passed": 6, "failed": 0, "terminated": 0, "skipped": 0},
+            "metricCount": len(metrics), "metrics": metrics,
+            **{key: str(path) for key, path in outputs.items()},
+            "outputHashes": {str(outputs[key]): hashlib.sha256(outputs[key].read_bytes()).hexdigest()
+                             for key in ("excel", "powerpoint")},
+        })
+        helper.validate_result(report)
+        outputs["manifest"].write_text(json.dumps(report), encoding="utf-8")
+        return report
+
+    def test_completion_threshold_and_measurement_gates(self):
+        run, result = self.executed_result()
+        self.app.agency = "mock-agency"
+        with self.assertRaisesRegex(ValueError, "both Execution and Results"):
+            self.app.analyse(run["id"], result["id"])
+        self.finish_stages(run)
+        current = self.app.store.get(run["id"])
+        for changes, reason in (
+            ({"completed_iterations": 5}, "Not all"),
+            ({"tools": ["run_report"]}, "power_light"),
+        ):
+            self.assertIn(reason, self.app.analysis_eligibility(current, result | changes))
+        for count in (1, 4, 5, 6):
+            self.assertIsNone(self.app.analysis_eligibility(current, result | {
+                "iterations": count, "completed_iterations": count,
+            }))
+        with self.assertRaisesRegex(ValueError, "not registered"):
+            self.app.analyse(run["id"], "another-run-result")
+        (Path(result["result_dir"]) / "sample_workload_005" / ".RUNNING").touch()
+        with self.assertRaisesRegex(ValueError, "still active"):
+            self.app.analyse(run["id"], result["id"])
+
+    def test_click_launches_dataanalysis_once_and_preserves_workload_state(self):
+        run, result = self.executed_result()
+        self.finish_stages(run)
+        self.app.agency = "mock-agency"
+        with patch("server.AgencySession") as transport:
+            session = transport.return_value
+            session.closed = False
+            session.turn_lock.locked.return_value = False
+            analysis = self.app.analyse(run["id"], result["id"])
+            again = self.app.analyse(run["id"], result["id"])
+            self.assertEqual(analysis["request_id"], again["request_id"])
+            self.assertEqual(transport.call_count, 1)
+            transport.assert_called_once_with(self.app, run["id"], agent_name="dataanalysis")
+            for _ in range(50):
+                if session.prompt.called:
+                    break
+                time.sleep(0.01)
+            prompt = session.prompt.call_args.args[0]
+            self.assertIn("dataanalysis.agent.md", prompt)
+            self.assertIn(result["result_dir"].replace("\\", "\\\\"), prompt)
+            self.assertIn("analysis_report", prompt)
+            self.assertIn('"scenario_id": 51', prompt)
+            self.assertEqual(self.app.store.get(run["id"])["stage_status"]["execution"], "finished")
+
+    def test_report_identity_hashes_and_major_percentiles(self):
+        run, result = self.executed_result()
+        self.finish_stages(run)
+        analysis = {"request_id": "request-1", "result_id": result["id"], "status": "working", "report": None}
+        self.app.store.update(run["id"], analysis=analysis)
+        report = self.report(result)
+        with self.assertRaisesRegex(ValueError, "stale"):
+            self.app.bridge(run["id"], "analysis_report", {"request_id": "another", "manifest": report["manifest"]})
+        self.app.bridge(run["id"], "analysis_report", {"request_id": "request-1", "manifest": report["manifest"]})
+        current = self.app.store.get(run["id"])
+        self.assertEqual(current["analysis"]["status"], "pass")
+        self.assertEqual(len(current["analysis"]["artifacts"]), 3)
+        chart = current["analysis"]["report"]["charts"][0]
+        self.assertEqual(chart["curve"][70], [70, 4.5])
+        self.assertEqual(len(chart["observations"]), 6)
+        major = current["analysis"]["report"]["majorMetrics"]
+        self.assertEqual(next(m for m in major if m["label"] == "Office-Word-Boot v2")["P90"], 5.5)
+        self.assertFalse(next(m for m in major if m["label"] == "Office-Outlook-Boot v2")["available"])
+        self.assertEqual(next(m for m in major if m["label"] == "Teams FPS")["unit"], "fps")
+        with self.assertRaisesRegex(ValueError, "identity"):
+            read_report(report["manifest"], result | {"scenario_id": 99},
+                        lambda p: self.app.safe_file(run["id"], p))
+        Path(report["excel"]).write_bytes(b"Changed by another user")
+        with self.assertRaisesRegex(ValueError, "hash mismatch"):
+            read_report(report["manifest"], result, lambda p: self.app.safe_file(run["id"], p))
+
+    def test_short_report_presentation_keeps_values_without_percentile_charts(self):
+        helper = load_helper()
+        for count in (1, 4, 5, 6):
+            with self.subTest(count=count):
+                metric = helper.metric_record(helper.Metric(
+                    "Performance metrics", "Office-Word-Boot v2", "ms", list(range(1, count + 1))))
+                report = {
+                    "metrics": [metric], "counts": {"requested": count},
+                    "status": "pass", "workloadStatus": "pass", "tools": ["perf_utc"], "issues": [],
+                }
+                presented = present_report(report)
+                selected = next(m for m in presented["majorMetrics"] if m["label"] == "Office-Word-Boot v2")
+                self.assertEqual(selected["values"], list(range(1, count + 1)))
+                self.assertEqual(len(presented["charts"]), 1 if count >= 5 else 0)
+
+    def test_analysis_failure_or_question_does_not_trigger_execution(self):
+        run, result = self.executed_result()
+        self.finish_stages(run)
+        current = self.app.store.get(run["id"])["status"]
+        self.app.store.update(run["id"], analysis={
+            "request_id": "request-1", "result_id": result["id"], "status": "working", "report": None,
+        })
+        self.app.finish_analysis(run["id"], "request-1")
+        self.assertEqual(self.app.store.get(run["id"])["analysis"]["status"], "blocked")
+        self.assertEqual(self.app.store.get(run["id"])["status"], current)
+        self.app.agency = "mock-agency"
+        self.app.store.request(run["id"], "form", {"message": "Missing dependency approval"})
+        with self.assertRaisesRegex(ValueError, "question"):
+            self.app.analyse(run["id"], result["id"])
+
+    def test_analysis_agent_completion_without_manifest_keeps_workload_status(self):
+        run, result = self.executed_result()
+        self.finish_stages(run)
+        self.app.store.update(run["id"], status="finished", analysis={
+            "request_id": "request-1", "result_id": result["id"], "status": "working", "report": None,
+        })
+        session = AgencySession(self.app, run["id"], agent_name="dataanalysis")
+        session.analysis_request = "request-1"
+        session.turn_lock.acquire()
+        with patch.object(session, "call", return_value={"stopReason": "end_turn"}):
+            session._prompt("Analyze only this invocation; no workload submission")
+        current = self.app.store.get(run["id"])
+        self.assertEqual(current["status"], "finished")
+        self.assertEqual(current["analysis"]["status"], "blocked")
+        self.assertEqual(current["stage_status"]["execution"], "finished")
+        self.assertFalse(session.turn_lock.locked())
+
+    def test_result_scope_rejects_another_profile_or_unapproved_folder(self):
+        for changes in ({"profile": "other"}, {"workload": "other"},
+                        {"result_dir": str(self.root)}, {"plan_id": True}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.executed_result(**changes)
 
 
 class HttpTests(Fixture):
@@ -592,6 +786,24 @@ class HttpTests(Fixture):
         _, parsed = self.request("/api/metrics", {"content": "Launch,15\nLaunch,16\n", "name": "manual.csv"})
         self.assertTrue(parsed["manual"])
         self.assertEqual(len(parsed["metrics"]), 2)
+
+    def test_analysis_endpoint_accepts_only_registered_run_selection_and_binary_download(self):
+        self.auth()
+        with patch.object(self.app, "analyse", return_value={"status": "working"}) as analyse:
+            self.assertEqual(self.request("/api/analyse", {"run_id": "selected", "result_id": "result-1"})[0], 200)
+            analyse.assert_called_once_with("selected", "result-1")
+            self.assertEqual(self.request("/api/analyse", {
+                "run_id": "selected", "result_id": "result-1", "result_dir": "another folder",
+            })[0], 400)
+            self.assertEqual(analyse.call_count, 1)
+        run = self.run_record()
+        report = self.repo / "report.pptx"
+        content = b"PK\x00\xffbinary power point fixture"
+        report.write_bytes(content)
+        artifact = self.app.bridge(run["id"], "artifact", {"path": str(report), "kind": "report"})
+        status, downloaded = self.request(f"/api/artifact?run_id={run['id']}&id={artifact['id']}&download=1")
+        self.assertEqual(status, 200)
+        self.assertEqual(downloaded, content)
 
     def test_static_assets_and_no_real_work_in_demo(self):
         for route in ("/", "/app.js", "/style.css"):

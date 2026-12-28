@@ -7,9 +7,10 @@ const state = {
   questionKey: null, specKey: "", polling: false, inputEpoch: 0, resultsEpoch: 0, selectionEpoch: 0,
   timingEvents: [], historyComplete: false, pipelineKey: "", pipelineFocus: "",
   attentionKey: "",
+  resultChoices: new Map(), analysisKeys: new Map(), analysisSubmitting: new Set(), resultRun: null,
 };
 const STAGES = [["inputs", "Inputs"], ["specification", "Specification"], ["generation", "Generation"], ["execution", "Execution"], ["results", "Results"]];
-const FACTORY_AGENTS = ["workload-orchestrator", "specgen", "workloadgen", "workload-execute"];
+const FACTORY_AGENTS = ["workload-orchestrator", "specgen", "workloadgen", "workload-execute", "dataanalysis"];
 
 function runIssues(run) {
   return Object.values(run.attention || {}).filter(issue => FACTORY_AGENTS.includes(issue.agent) && ["blocked", "failed"].includes(issue.status));
@@ -349,7 +350,7 @@ function renderWorkspace() {
   const agentStatus = (name, agent) => issueStatus(issues.filter(issue => issue.agent === canonicalAgent(r, name)))
     || (waiting.has(name) || waiting.has(agent.name) ? "waiting for you" : agent.status);
   const activeStates = new Set(["starting", "queued", "working", "blocked", "waiting for child", "waiting for user", "needs input", "awaiting approval"]);
-  const terminal = ["finished", "failed", "interrupted", "disconnected"].includes(r.status);
+  const terminal = ["finished", "failed", "interrupted", "disconnected"].includes(r.status) && r.analysis?.status !== "working";
   let active = terminal ? [] : Object.entries(r.agents).filter(([name, a]) =>
     waiting.has(name) || waiting.has(a.name) || issueStatus(issues.filter(issue => issue.agent === canonicalAgent(r, name)))
       || activeStates.has(String(a.status || "").replaceAll("_", " ")));
@@ -387,6 +388,176 @@ function renderWorkspace() {
   $("run-calm").textContent = r.status === "finished" ? "Agent work finished."
     : r.status === "idle" ? "Agent idle. No question is waiting for your answer."
     : "No action needed. Questions and spec approval will appear here.";
+  renderResultAnalysis($("executed-result"), r);
+  if (state.resultRun?.id === r.id) {
+    state.resultRun = r;
+    renderResultAnalysis($("result-analysis"), r);
+  }
+}
+
+function analysisReason(run, result) {
+  if (run.demo || !["run_now", "both"].includes(run.inputs.execution_mode)) return "No workload was executed in this mode.";
+  if (["execution", "results"].some(stage => run.stage_status?.[stage] !== "finished")) return "Wait for Execution and Results to finish.";
+  if (!result) return "Select an explicitly reported executed invocation.";
+  if (result.completed_iterations !== result.iterations) return "Not all requested iterations have completed.";
+  if (!result.tools.some(t => ["power_light", "perf_utc"].includes(t))) return "No power_light or perf_utc measurements were collected.";
+  if (runIssues(run).some(issue => ["execution", "results"].includes(issue.stage))) return "Resolve the execution/results blocker before analysis.";
+  return null;
+}
+
+async function analyseResult(runId, resultId) {
+  if (state.analysisSubmitting.has(runId)) return;
+  state.analysisSubmitting.add(runId);
+  try {
+    const analysis = await api("/api/analyse", {run_id: runId, result_id: resultId});
+    notice();
+    if (state.run?.id === runId) {
+      state.run.analysis = analysis;
+      renderResultAnalysis($("executed-result"), state.run);
+    }
+    if (state.resultRun?.id === runId) {
+      state.resultRun.analysis = analysis;
+      renderResultAnalysis($("result-analysis"), state.resultRun);
+    }
+  } catch (error) {
+    notice(error.status ? error.message : "Analysis startup could not be confirmed. Refresh this run before retrying; no workload rerun was requested.");
+  } finally {
+    state.analysisSubmitting.delete(runId);
+  }
+}
+
+function renderResultAnalysis(target, run) {
+  const results = run.results || [];
+  target.hidden = !results.length && !["execution", "results"].includes(run.stage);
+  if (target.hidden) return;
+  let selected = state.resultChoices.get(run.id);
+  if (!selected && results.length === 1) selected = results[0].id;
+  const result = results.find(r => r.id === selected);
+  const analysis = run.analysis?.result_id === selected ? run.analysis : null;
+  const reason = analysisReason(run, result);
+  const key = JSON.stringify([run.id, results, selected, reason, analysis, run.status]);
+  if (state.analysisKeys.get(target.id) === key) return;
+  state.analysisKeys.set(target.id, key);
+  const select = node("select", {"aria-label": "Executed invocation"},
+    node("option", {value: ""}, "Select an executed invocation"),
+    results.map(r => node("option", {value: r.id}, `Plan ${r.plan_id} / Scenario ${r.scenario_id} / ${r.status} / ${r.completed_iterations}/${r.iterations} iterations`)));
+  select.value = selected || "";
+  select.disabled = run.analysis?.status === "working";
+  select.onchange = () => {
+    state.resultChoices.set(run.id, select.value);
+    renderResultAnalysis(target, run);
+    const other = target.id === "executed-result" ? $("result-analysis") : $("executed-result");
+    const otherRun = other.id === "executed-result" ? state.run : state.resultRun;
+    if (otherRun?.id === run.id) renderResultAnalysis(other, otherRun);
+  };
+  const action = button(analysis?.status === "working" ? "Analysing..." : "Analyse",
+    () => analyseResult(run.id, result.id), "primary");
+  action.disabled = Boolean(reason) || run.analysis?.status === "working";
+  action.title = reason || "Analyse this existing result folder using the dataanalysis agent; do not rerun the workload.";
+  target.replaceChildren(node("div", {class: "panel-title"},
+    node("h2", {}, "Executed result"), action),
+  node("label", {}, "Invocation", select),
+  result ? node("p", {class: "small"}, result.result_dir, " / ", result.tools.join(", "), " / Source: ", result.source) : null,
+  reason ? node("p", {class: "muted"}, reason) : null);
+  if (analysis) {
+    target.append(node("p", {class: analysis.status === "blocked" ? "fixture-banner" : "muted", role: "status"},
+      `${analysis.status}: ${analysis.message}`));
+    if (["needs_input", "awaiting_approval"].includes(run.status)) {
+      target.append(button("Answer analysis question", () => selectRun(run.id)));
+    }
+    if (analysis.report) renderAnalysisReport(target, analysis, run.id);
+  }
+  if (!results.length) target.append(node("p", {class: "muted"},
+    "The execution agent must report the actual invocation identity and result folder before analysis. No newest-folder selection is performed."));
+}
+
+function metricValue(value) {
+  return value == null ? "Unavailable" : Number(value).toLocaleString(undefined, {maximumFractionDigits: 3});
+}
+
+function renderAnalysisReport(target, analysis, runId) {
+  const report = analysis.report;
+  const showPercentiles = report.counts.requested >= 5;
+  target.append(node("p", {class: "small"},
+    `Workload: ${report.workloadStatus} / Analysis: ${report.status} / Iterations: ${report.counts.completed}/${report.counts.requested} / Passed: ${report.counts.passed}`));
+  target.append(node("div", {class: "actions"}, (analysis.artifacts || []).map(a => node("a", {
+    href: `/api/artifact?run_id=${encodeURIComponent(runId)}&id=${encodeURIComponent(a.id)}&download=1`,
+    class: "analysis-download",
+  }, a.path.split(/[\\/]/).at(-1)))));
+  const rows = report.majorMetrics.map(m => [
+    m.label, m.available ? m.name : "Not collected", m.available ? m.unit : "\u2014",
+    ...(showPercentiles ? [
+      ...["P50", "P70", "P90"].map(p => m.available ? metricValue(m[p]) : "Unavailable"),
+      m.available && m.CoV != null ? `${metricValue(m.CoV * 100)}%` : "Unavailable",
+      m.available ? `${m.validSamples}/${m.requestedSamples}` : "0",
+    ] : Array.from({length: report.counts.requested}, (_, index) =>
+      m.available ? metricValue(m.values[index]) : "Unavailable")),
+  ]);
+  target.append(node("h3", {}, "Major power and performance metrics"),
+    table(["Metric", "Source metric", "Unit", ...(showPercentiles
+      ? ["P50", "P70", "P90", "CoV", "Valid n/N"]
+      : Array.from({length: report.counts.requested}, (_, index) => `it${index + 1}`))], rows));
+  for (const issue of report.issues) target.append(node("p", {class: "fixture-banner"}, issue));
+  if (!showPercentiles) {
+    target.append(node("p", {class: "small"}, "Per-iteration values only. Percentile plots are shown for 5 or more iterations."));
+    return;
+  }
+  const majorNames = new Set(report.majorMetrics.filter(m => m.available).map(m => `${m.group}|${m.name}`));
+  const plots = node("div", {class: "percentile-grid"});
+  const others = node("details", {}, node("summary", {}, "All other measured metrics"));
+  const otherPlots = node("div", {class: "percentile-grid"});
+  for (const metric of report.charts) {
+    const card = node("article", {class: "percentile-card", "data-metric": metric.name},
+      node("h3", {}, metric.name), node("p", {class: "small"},
+        `${metric.group} / ${metric.unit} / n=${metric.validSamples}/${metric.requestedSamples}`));
+    card.append(percentilePlot(metric));
+    if (majorNames.has(`${metric.group}|${metric.name}`)) plots.append(card);
+    else otherPlots.append(card);
+  }
+  target.append(node("h3", {}, "Percentile plots"), plots);
+  target.append(node("p", {class: "small"}, "Raw observations are retained; red points are 1.5 x IQR outliers. P50, P70 and P90 use inclusive linear interpolation."));
+  if (otherPlots.childElementCount) { others.append(otherPlots); target.append(others); }
+}
+
+function percentilePlot(metric) {
+  if (!metric.curve.length) return node("p", {class: "muted"}, "No valid measurements; no curve generated.");
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 520 280");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", `${metric.name}: percentile distribution in ${metric.unit}`);
+  const add = (tag, attributes, text) => {
+    const item = document.createElementNS(svg.namespaceURI, tag);
+    for (const [key, value] of Object.entries(attributes)) item.setAttribute(key, String(value));
+    if (text != null) item.textContent = text;
+    svg.append(item);
+    return item;
+  };
+  const values = metric.curve.map(p => p[1]);
+  let low = Math.min(...values), high = Math.max(...values);
+  const padding = Math.max((high - low) * 0.12, Math.abs(high) * 0.02, 0.001);
+  low -= padding; high += padding;
+  const x = p => 65 + p * 4.1, y = value => 225 - (value - low) / (high - low) * 190;
+  for (const p of [0, 25, 50, 70, 90, 100]) {
+    add("line", {x1: x(p), x2: x(p), y1: 35, y2: 225, class: "plot-grid"});
+    add("text", {x: x(p), y: 245, "text-anchor": "middle"}, p);
+  }
+  for (let i = 0; i <= 4; i++) {
+    const value = low + (high - low) * i / 4;
+    add("text", {x: 58, y: y(value) + 4, "text-anchor": "end"}, metricValue(value));
+  }
+  add("polyline", {points: metric.curve.map(([p, value]) => `${x(p)},${y(value)}`).join(" "),
+    class: "plot-curve", fill: "none"});
+  for (const observation of metric.observations) add("circle", {
+    cx: x(observation.percentile), cy: y(observation.value), r: observation.outlier ? 5 : 3,
+    class: observation.outlier ? "plot-outlier" : "plot-observation",
+  });
+  for (const p of [50, 70, 90]) {
+    add("circle", {cx: x(p), cy: y(metric[`P${p}`]), r: 5, class: "plot-marker"});
+    add("text", {x: 65 + (p === 50 ? 0 : p === 70 ? 140 : 280), y: 18},
+      `P${p}: ${metricValue(metric[`P${p}`])}`);
+  }
+  add("text", {x: 270, y: 272, "text-anchor": "middle"}, `Percentile / ${metric.unit}`);
+  return svg;
 }
 
 function renderAttention(run, issues) {
@@ -634,10 +805,19 @@ async function loadProfiles() {
 async function loadResults() {
   const epoch = ++state.resultsEpoch;
   const runId = $("result-run").value || state.run?.id;
-  if (!runId) return;
+  if (!runId) {
+    state.resultRun = null;
+    $("result-analysis").hidden = true;
+    return;
+  }
+  state.resultRun = null;
+  $("result-analysis").hidden = true;
+  state.analysisKeys.delete("result-analysis");
   const {run} = await api(`/api/run?id=${encodeURIComponent(runId)}`);
   if (epoch !== state.resultsEpoch) return;
   $("result-run").value = runId;
+  state.resultRun = run;
+  renderResultAnalysis($("result-analysis"), run);
   if (run.demo) {
     const metrics = await api("/api/metrics", {content: "Word launch,1240\nWord launch,1180\nSave document,340\n",
       name: "FIXTURE METRICS - no DUT run"});
@@ -747,6 +927,15 @@ async function start() {
   if (selected && state.runs.some(r => r.id === selected)) await selectRun(selected, false);
   setView(fragment.get("view") === "results" ? "results" : state.run ? "workspace" : "runs");
   setInterval(() => safe(async () => { await updateRun(); }), 1200);
+  setInterval(() => safe(async () => {
+    if (state.view !== "results" || !state.resultRun || state.resultRun.id === state.run?.id) return;
+    const id = state.resultRun.id;
+    const {run} = await api(`/api/run?id=${encodeURIComponent(id)}`);
+    if (state.resultRun?.id === id) {
+      state.resultRun = run;
+      renderResultAnalysis($("result-analysis"), run);
+    }
+  }), 1200);
   setInterval(() => { if (state.view === "workspace") renderPipeline(); }, 1000);
   window.addEventListener("resize", () => {
     state.pipelineFocus = "";

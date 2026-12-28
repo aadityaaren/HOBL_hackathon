@@ -21,9 +21,9 @@ latest folders, guess identities, or silently choose a baseline.
 | `mode` | `analyze` by default; `compare` only when explicitly requested. Reject conflicting modes/inputs. |
 | `workload`, `profile` | Required for analyze; exact existing workload and selected profile. Resolve from verified handoff/metadata rather than asking again. |
 | `plan_id`, `scenario_id` | Required for analyze; positive IDs for one actual invocation, not a plan template or another run. |
-| `iterations` | Required for analyze; actual requested `global:iterations`, strictly greater than 5. Dashboard `Iterations="1"` is not this count. |
+| `iterations` | Required for analyze; actual requested positive `global:iterations`. Show per-iteration values only for 1-4 iterations; percentile summaries/plots for 5 or more. Dashboard `Iterations="1"` is not this count. |
 | `result_dir` | Required for analyze; verified parent of the selected row's actual `RunDir`, containing its iteration folders. |
-| `power_calculation_script` | Required when power was collected; accessible user-approved calculation script. |
+| `power_calculation_script` | Optional custom script for power data; defaults to the repository's `utilities\power_calculation.py`. |
 | `device_name` | Required for power; verified family from run metadata or supplied value consistent with it. Never infer from an arbitrary profile name. |
 | `baseline_manifest`, `candidate_manifest` | Both required for compare; explicitly selected versioned single-invocation JSON manifests. Distinct invocations of the same workload. |
 | `python_path` | Discover a real executable in an approved dedicated analysis environment; no pyenv shim. |
@@ -35,9 +35,11 @@ Keep analysis status independent from workload status.
 
 ## 2. Scope, eligibility and access
 
-- Analysis requires **more than 5 iterations in one workload row**:
-  5 does not qualify; 6 does. `runs_per_trigger`, profiles, and separate plan
-  cycles must not be combined to reach the threshold.
+- Manual analysis accepts any positive iteration count in one workload row:
+  **1-4 iterations show only per-iteration values; 5 or more show percentile
+  summaries and plots.** `runs_per_trigger`, profiles, and separate plan cycles
+  must not be combined to reach the plotting threshold. The existing unattended
+  runner's automatic invocation threshold remains more than 5 iterations.
 - Results must contain execution evidence for `power_light` or `perf_utc`.
   Analyze power only from `power_light`, performance only from `perf_utc`,
   and both when both ran. `run_report` or a run-type label alone is insufficient.
@@ -48,11 +50,15 @@ Keep analysis status independent from workload status.
   identities block analysis; do not manufacture `run_info.csv`, weaken checks,
   drop failed folders, or substitute passing folders from another invocation.
 - Power calculations require a verified device family and an accessible
-  `power_calculation_script`. The user-provided reference is
-  `C:\Users\admin\OneDrive\Desktop\SOC_Calculation\SOC_Calculation_Script.py`.
-  Inspect it before use; it currently supports Pantherlake, Cadmus, and Heracles.
-  Accept a supplied path/device name or verified run metadata; never substitute
-  other formulas. Script/device outputs that are unsupported remain unavailable.
+  calculation script. Use the bundled `utilities\power_calculation.py` by default;
+  it implements the supplied Pantherlake, Cadmus, and Heracles formulas.
+  A user-supplied `power_calculation_script` overrides this default; inspect it
+  before use and pass its actual path to `--power-calculation-script`. Custom
+  scripts must expose `calculate_power(csv_file, device_name)` returning a tuple
+  of SoC, Total, Memory and Display power in Watts (`None` for unavailable values).
+  Accept a supplied device name or verified run metadata; never guess a family
+  or replace an invalid custom script with the default. Unsupported/missing-rail
+  calculations remain unavailable rather than being zero-filled.
 - Percentile styling references are in
   `C:\Users\admin\Downloads\percentile plot`. Read these as examples only; do
   not execute their hardcoded datasets or output paths, or copy that data into
@@ -142,12 +148,16 @@ checks and exact missing inputs/access. Never retry a workload to repair reports
 ### Single-run Excel
 
 Save `<workload>_plan<PlanID>_scenario<ScenarioID>_analysis.xlsx` directly in the
-selected result folder, next to the iteration folders. The `Metrics` worksheet
-has exactly these columns, extending through the actual N:
+selected result folder, next to the iteration folders. For 5 or more iterations,
+the `Metrics` worksheet has these columns, extending through the actual N:
 
 ```text
 metric | it1 | it2 | it3 | ... | itN | P50 | P70 | P90 | CoV
 ```
+
+For 1-4 iterations, keep only `metric | it1 | ... | itN`, with no percentile or
+CoV columns. Return those specified metrics and their individual iteration
+values in the UI, not percentile summaries or plots. Missing values stay blank.
 
 Keep `Metrics` columns unchanged. Add a `Summary` sheet with run identity,
 requested/completed/passed counts, complete/incomplete metric counts,
@@ -160,6 +170,19 @@ Group `Metrics` rows in this order, with section headings and blank separators:
    rails are unavailable, never zero-filled.
 3. Every performance metric from `*perfMetric.csv`, `*PerfMetrics.csv`, or the
    current `perf_utc\*PerfUtcMetrics.csv` output (case-insensitive).
+   When present with perf_utc evidence, include existing Teams call-health FPS
+   and video dimensions from `teams_call_health_info_rollup.csv`, retaining
+   fps/px units. For power data, include estimated Battery Life in hours only
+   from actual `Config.csv` design capacity and the script's per-run Total Power;
+   never use a reference workbook's capacity or guessed battery metadata.
+
+When invoked by the Factory UI's Analyse action, use only its registered result
+identity/folder and request_id. No workload rerun or submission is authorized.
+Return the actual shared-helper manifest through the `factory-ui` bridge's
+`analysis_report` tool with that request_id. Propagate the bridge contract to
+children. Report missing dependencies/calculation inputs using ask_user in the
+same session; do not silently install or substitute another folder. Do not mark
+analysis complete until the host accepts the validated report.
 
 Preserve metric names, occurrences, order, and units (power W, UTC duration ms).
 Repeated measurements within an iteration are separate occurrence-qualified
@@ -177,7 +200,8 @@ unavailable for a zero mean or no valid values. Report valid sample counts.
 
 ### Single-run PowerPoint
 
-Save a `.pptx` beside the Excel file, not just loose plot images. Use an overview
+Save a `.pptx` beside the Excel file, not just loose plot images. For 1-4
+iterations use per-iteration value tables without charts. For 5 or more use an overview
 slide plus one readable percentile chart per metric, grouped like Excel:
 
 - Percentiles 0-100 on X; actual value and units on Y.
@@ -212,7 +236,8 @@ metricCount, metrics, issues, excel, powerpoint, manifest, outputHashes
 `partial`, `blocked`, or `skipped`. `counts` always has requested/completed/
 passed/failed/terminated/skipped; unverified counts are null, never invented zero.
 Analysis metrics carry ordered per-iteration values, valid/requested sample
-counts, units and P50/P70/P90/CoV. Comparison metrics carry both source metrics,
+counts, units and P50/P70/P90/CoV (null for 1-4 iterations). Percentile comparisons
+require at least 5 iterations in both invocations. Comparison metrics carry both source metrics,
 deltas and neutral direction; root counts refer to the candidate, with baseline
 counts/identity in `context.baseline`. `context.sources` and `outputHashes`
 record provenance. Missing artifact paths are null, not success-shaped promises.

@@ -12,7 +12,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-AGENTS = ("workload-orchestrator", "specgen", "workloadgen", "workload-execute")
+AGENTS = ("workload-orchestrator", "specgen", "workloadgen", "workload-execute", "dataanalysis")
 STAGES = ("inputs", "specification", "generation", "execution", "results")
 HEADER = [
     "sequence", "scenario", "actions", "inter-action_delay_seconds",
@@ -267,6 +267,7 @@ class Store:
             "agents": {}, "artifacts": [], "device": {}, "usage": None,
             "session_id": None, "approved_spec": None,
             "attention": {},
+            "stage_status": {}, "results": [], "analysis": None,
         }
         with self.lock:
             self.db.execute("INSERT INTO runs VALUES (?,?)", (run["id"], json.dumps(run)))
@@ -283,6 +284,16 @@ class Store:
 
     def decode_run(self, doc):
         run = json.loads(doc)
+        if "stage_status" not in run:
+            run["stage_status"] = {}
+            for row in self.db.execute(
+                "SELECT data FROM events WHERE run_id=? AND kind='stage' ORDER BY seq", (run["id"],),
+            ):
+                data = json.loads(row[0])
+                if data.get("stage") in STAGES:
+                    run["stage_status"][data["stage"]] = data.get("status")
+        run.setdefault("results", [])
+        run.setdefault("analysis", None)
         if "attention" not in run:
             run["attention"] = {}
             stage = "inputs"
@@ -321,6 +332,8 @@ class Store:
             )
             sequence = cursor.lastrowid
             if run is not None:
+                if kind == "stage" and payload.get("stage") in STAGES:
+                    run["stage_status"][payload["stage"]] = payload.get("status")
                 apply_attention(run["attention"], kind, payload, agent,
                                 run["stage"], at, run_id)
                 self.db.execute("UPDATE runs SET doc=? WHERE id=?", (json.dumps(run), run_id))

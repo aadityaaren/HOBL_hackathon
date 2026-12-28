@@ -24,7 +24,7 @@ Never choose a DUT for the user. CSV, author, and platform are not needed again.
 | `runs_per_trigger` | Positive integer; new execution defaults to `1`; maps to `jobs[].runsPerDay`, sequential whole-plan cycles, not separate trigger times. |
 | `frequency`, `time` | Required for schedule/both: `Daily`, `Weekly`, or `Monthly`, and host-local `HH:mm`. Only if time is delegated, choose `22:00` for a new isolated schedule. |
 | `day_of_week` / `day_of_month` | Weekly requires one weekday; Monthly requires an integer `1-28`; otherwise omit. |
-| `tools` | Inherit effective profile defaults unless explicitly overridden; preserve HOBL replacement versus `+` addition semantics. |
+| `tools` | Inherit effective profile defaults unless explicitly overridden, then apply measurement-driven additions from section 3; preserve HOBL replacement versus `+` addition semantics. |
 | `parameter_overrides` | Optional fully qualified `section:key=value` entries; validate against definitions. |
 | `email_enabled`, `email_to` | New isolated config defaults to `false`; enabling requires recipients, an existing approved Outlook helper, and interactive host session. |
 | `testplan_name` | Safe basename, default `<workload>_execute`; no path, extension, or traversal. |
@@ -114,6 +114,26 @@ Do not expand infrastructure checks into prohibited app/document-state checks.
    ambiguous measurement intent, schedule fields, or permission beyond scope.
    Do not ask for routine defaults or redundant approval of an explicit operation.
 
+### Measurement-driven tool selection
+
+When creating workload testplan rows, a request for measurements authorizes the
+following tool additions without asking the user to name the tools:
+
+- **Power measurements** (including explicit `run_type=Power`): add `power_light`.
+- **Performance measurements** (including explicit `run_type=Perf` or
+  `run_type=Performance`): add both `perf_utc` and `run_report`.
+- **Both measurement types:** add all three tools.
+
+Merge only missing tools into each row's effective `global:tools`, preserving
+other inherited or explicitly selected tools and avoiding duplicates. When
+extending inherited defaults, use `global:tools="+power_light"` for power or
+`global:tools="+perf_utc run_report"` for performance. Merge with any explicit
+tool override into one `global:tools` argument per row, retaining replacement
+versus addition semantics. If an explicit tool exclusion conflicts with these
+additions, clarify rather than silently overriding it. Record measurement intent
+as the source of the additions; leave tools unchanged when neither is requested.
+Apply these settings to testplans, not workload code, libraries, or profiles.
+
 ## 4. Fixed workflow
 
 ### A. Resolve and prepare offline
@@ -150,16 +170,19 @@ Do not expand infrastructure checks into prohibited app/document-state checks.
   repo-relative testplans, and integer `runsPerDay`. Keep verified server/monitor/
   report settings, `overlap: "skip"`, and runner locks. Preserve unrelated jobs.
   A Daily report period for run_now is not permission to register a daily task.
-  Add no prep/charge/cleanup rows or tool overrides unless explicitly requested;
+  Add no prep/charge/cleanup rows unless explicitly requested. Tool overrides
+  require an explicit request or measurement-driven additions from section 3;
   standard HOBL prep may run with submission and must be disclosed.
 - For a workload row with `global:iterations > 5` and effective `power_light` or
   `perf_utc` tools, read
   `.github\agents\dataanalysis.agent.md` and enable per-job `analysis` in the
   dedicated config. Resolve `pythonPath` to a real executable in a dedicated
   analysis environment and verify `tools\analyze_workload.py --check-dependencies`.
-  For power results, also resolve `powerCalculationScript` and a verified
-  `deviceName` (or available run metadata); use the user's supplied calculation
-  script, not guessed formulas. Preserve `monitor.enabled=true`. Verify the
+  For power results, also resolve a verified `deviceName` (or available run
+  metadata). Use the bundled `utilities\power_calculation.py` unless the user
+  supplies a custom `powerCalculationScript`; validate and preserve that override,
+  never guess formulas or fall back from an invalid custom script.
+  Preserve `monitor.enabled=true`. Verify the
   task identity can read/execute these dependencies and write actual result
   folders before live execution. Do not modify existing schedules to enable it.
   Missing analysis dependencies block live work, not offline preparation.

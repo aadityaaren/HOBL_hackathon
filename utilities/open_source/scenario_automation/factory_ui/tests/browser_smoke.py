@@ -134,6 +134,77 @@ CHECK = r'''
   check(timingEvent(event(1,"acp.agent_message_chunk",{text:"not timing data"}))===null,"Raw activity retained for timing");
   check(duration(3661000)==="1h 01m 01s","Duration formatting failed");
   await until(() => window.document.querySelector("#connection")?.textContent.includes("Fixture"), "Host not ready");
+  {
+  const analysisRun = {
+    id:"analysis-visual-fixture", demo:false, stage:"results", status:"idle",
+    inputs:{execution_mode:"run_now"}, attention:{},
+    stage_status:{execution:"finished",results:"finished"},
+    results:[{id:"result-one",plan_id:41,scenario_id:51,iterations:6,completed_iterations:6,
+      tools:["power_light","perf_utc"],status:"pass",result_dir:"fixture result folder",source:"Synthetic test only"}],
+    analysis:null,
+  };
+  const analysisBox = document.getElementById("result-analysis");
+  renderResultAnalysis(analysisBox, analysisRun);
+  check(!analysisBox.querySelector("button").disabled, "Completed six-iteration result cannot be analysed");
+  renderResultAnalysis(analysisBox, {...analysisRun,stage_status:{execution:"working",results:"finished"}});
+  check(analysisBox.querySelector("button").disabled, "Analysis allowed before execution completed");
+  renderResultAnalysis(analysisBox, {...analysisRun,results:[{...analysisRun.results[0],iterations:5,completed_iterations:5}]});
+  check(!analysisBox.querySelector("button").disabled, "Five completed iterations cannot be analysed");
+  renderResultAnalysis(analysisBox, {...analysisRun,results:[{...analysisRun.results[0],iterations:4,completed_iterations:4}]});
+  check(!analysisBox.querySelector("button").disabled, "Short completed runs cannot show iteration values");
+  renderResultAnalysis(analysisBox, {...analysisRun,results:[...analysisRun.results,{...analysisRun.results[0],id:"other-cycle",plan_id:42}]});
+  check(analysisBox.querySelector("button").disabled, "Multiple invocations were selected automatically");
+  const values = [1,2,3,4,5,6], curve = Array.from({length:101},(_,p)=>[p,1+p/20]);
+  const metric = {name:"Office-Word-Boot v2",group:"Performance metrics",unit:"ms",
+    P50:3.5,P70:4.5,P90:5.5,CoV:.2,validSamples:6,requestedSamples:6,values,curve,
+    observations:values.map((value,i)=>({value,percentile:i*20,outlier:i===5}))};
+  renderResultAnalysis(analysisBox,{...analysisRun,analysis:{result_id:"result-one",status:"pass",
+    message:"Verified fixture only",report:{status:"pass",workloadStatus:"pass",counts:{completed:6,requested:6,passed:6},
+    tools:["perf_utc"],issues:[],majorMetrics:[{...metric,label:"Office-Word-Boot v2",available:true},
+      {label:"Office-Outlook-Boot v2",available:false}],charts:[metric]},artifacts:[]}});
+  check(analysisBox.querySelectorAll("svg").length===1,"Percentile chart is missing");
+  check(analysisBox.querySelectorAll(".plot-marker").length===3,"P50/P70/P90 markers are missing");
+  check(analysisBox.querySelectorAll(".plot-outlier").length===1,"Outlier observation not displayed");
+  check(analysisBox.textContent.includes("Unavailable"),"Uncollected important metrics were hidden or zero-filled");
+  check(analysisBox.textContent.includes("20%"),"CoV is not displayed as percentage");
+  for (const count of [1,4]) {
+    const shortMetric = {...metric,values:values.slice(0,count),requestedSamples:count,validSamples:count};
+    renderResultAnalysis(analysisBox,{...analysisRun,results:[{...analysisRun.results[0],iterations:count,completed_iterations:count}],
+      analysis:{result_id:"result-one",status:"pass",message:"Values only",artifacts:[],
+      report:{status:"pass",workloadStatus:"pass",counts:{completed:count,requested:count,passed:count},
+      tools:["perf_utc"],issues:[],majorMetrics:[{...shortMetric,label:"Office-Word-Boot v2",available:true}],
+      charts:[shortMetric]}}});
+    check(analysisBox.querySelectorAll("svg").length===0,"Short run still shows percentile plots");
+    const headers=[...analysisBox.querySelectorAll("th")].map(h=>h.textContent);
+    check(headers.includes("it"+count) && !headers.includes("P50") && !headers.includes("CoV"),"Short run is missing iteration columns or showing statistics");
+    const cells=[...analysisBox.querySelectorAll("tbody tr:first-child td")].map(cell=>cell.textContent);
+    check(JSON.stringify(cells.slice(3))===JSON.stringify(values.slice(0,count).map(String)),"Short-run metric values do not match every iteration");
+    check(analysisBox.textContent.includes("Office-Word-Boot v2"),"Specified short-run metric disappeared");
+  }
+  renderResultAnalysis(analysisBox,{...analysisRun,results:[{...analysisRun.results[0],iterations:5,completed_iterations:5}],
+    analysis:{result_id:"result-one",status:"pass",message:"Five-run plot",artifacts:[],
+    report:{status:"pass",workloadStatus:"pass",counts:{completed:5,requested:5,passed:5},
+    tools:["perf_utc"],issues:[],majorMetrics:[{...metric,label:"Office-Word-Boot v2",available:true}],charts:[metric]}}});
+  check(analysisBox.querySelectorAll("svg").length===1,"Exactly five iterations must show percentile plots");
+  const originalApi = api;
+  let analysisClicks = 0, releaseAnalysis;
+  api = async (path, body) => {
+    if (path === "/api/analyse") {
+      check(body.run_id===analysisRun.id && body.result_id==="result-one","Analysis click targeted another run");
+      analysisClicks++;
+      return await new Promise(resolve=>{releaseAnalysis=resolve;});
+    }
+    return originalApi(path,body);
+  };
+  const firstClick = analyseResult(analysisRun.id,"result-one");
+  await analyseResult(analysisRun.id,"result-one");
+  releaseAnalysis({status:"working",result_id:"result-one",message:"Fixture only"});
+  await firstClick;
+  api = originalApi;
+  check(analysisClicks===1,"Duplicate Analyse clicks submitted multiple requests");
+  state.analysisKeys.delete("result-analysis");
+  analysisBox.hidden=true;
+  }
   check(!location.hash.includes("key="), "Launch key was not removed");
   check(!document.querySelector("#attachments, #input-review"), "Removed new-run controls remain");
   check(!document.querySelector("[data-tab], #activity, #inspector, #reply-form, #tab-device, #tab-tools, #tab-logs, #tab-artifacts"), "Technical workspace remains");
@@ -333,8 +404,8 @@ CHECK = r'''
       message:agent+" <img src=x onerror=alert(1)> "+"x".repeat(4100),at:stamp(0),source:"stage"};
   }
   renderWorkspace();
-  check(document.querySelectorAll(".attention-card").length===5,"Named agent failures are missing");
-  check(document.querySelectorAll(".attention-card.tone-error").length===4,"Failures are not red");
+  check(document.querySelectorAll(".attention-card").length===FACTORY_AGENTS.length+1,"Named agent failures are missing");
+  check(document.querySelectorAll(".attention-card.tone-error").length===FACTORY_AGENTS.length,"Failures are not red");
   check(!document.querySelector("#issues img"),"Error text became HTML");
   check([...document.querySelectorAll(".attention-card")].some(card=>card.textContent.includes("Message truncated")),"Long issue has no truncation label");
   check(document.querySelector('[data-stage="specification"]').classList.contains("tone-error"),"Past-stage failure disappeared behind current stage");
@@ -525,6 +596,20 @@ def main():
                             image = devtools.call("Page.captureScreenshot", {"format": "png", "captureBeyondViewport": False})
                             (args.screenshots / f"{label}-{theme}.png").write_bytes(base64.b64decode(image["data"]))
                 print("Desktop/mobile, light/dark: passed. Pipeline visible; no page overflow.")
+                devtools.evaluate("""(()=>{
+                  state.run={id:"plot-layout",stage:"results",status:"idle",demo:false,
+                    inputs:{execution_mode:"run_now"},stage_status:{execution:"finished",results:"finished"},
+                    results:[],attention:{}};
+                  setView("workspace");
+                  const plot=percentilePlot({name:"Fixture",unit:"ms",curve:[[0,1],[100,6]],
+                    observations:[],P50:3.5,P70:4.5,P90:5.5});
+                  const box=document.getElementById("executed-result");
+                  box.hidden=false;
+                  box.replaceChildren(node("div",{class:"percentile-grid"},node("article",{class:"percentile-card"},plot)));
+                })()""")
+                if devtools.evaluate("document.documentElement.scrollWidth>innerWidth"):
+                    raise AssertionError("Percentile plots overflow the mobile viewport")
+                print("Analysis gating, important metrics, percentile plots, duplicate-click protection and mobile chart layout: passed.")
                 if devtools.errors:
                     raise AssertionError(str(devtools.errors))
         finally:

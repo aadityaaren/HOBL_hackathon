@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from agency import AgencySession
+from analysis import load_helper, read_report, present_report
 from core import (AGENTS, HEADER, MAX_FILE, STAGES, Store, identity, now,
                   parse_metrics, parse_spec, validate_inputs, within)
 
@@ -43,6 +44,12 @@ After saving report the spec via artifact, which verifies approval identity.
 Report all four generated files, testplan/config and log/report/metrics paths via
 artifact. Publish actual observed PlanID/device progress via device with its
 source. Never infer DUT success from generation, process exit or submission.
+When a workload invocation finishes, publish it through execution_result with
+its exact workload/profile/PlanID/ScenarioID, core iteration count, completed
+iteration count, actual measurement tools, status, parent result folder and
+evidence source. Report each cycle separately. Do not report a premature
+dashboard Complete state as all iterations completed. Mark execution and
+results stages finished only when their actual work completes.
 Use the existing orchestrator and execution scripts, not a second pipeline.
 Advanced explicit settings in the inputs must reach workload-execute unchanged;
 do not forward inactive schedule/email fields. Do not select another DUT.
@@ -89,6 +96,9 @@ class Factory:
         except (OSError, subprocess.TimeoutExpired):
             pass
         for run in self.store.runs():
+            if run["analysis"] and run["analysis"]["status"] == "working":
+                self.analysis_failed(run["id"], run["analysis"]["request_id"],
+                                     "Host restarted; analysis was not replayed. Analyse existing results again.")
             if run["status"] not in {"finished", "failed", "interrupted", "disconnected"}:
                 self.store.expire(run["id"], "Host restarted; do not replay this request")
                 self.store.update(run["id"], status="disconnected")
@@ -185,7 +195,8 @@ class Factory:
     def start(self, review_id):
         if self.demo_only:
             raise ValueError("Demo mode cannot launch Agency; use the fixture button")
-        if not self.agency or not all(self.health()["agents"].values()):
+        if not self.agency or not all(present for name, present in self.health()["agents"].items()
+                                      if name != "dataanalysis"):
             raise ValueError("Agency or a required repository agent is missing")
         with self.lock:
             review = self.reviews.get(review_id)
@@ -291,16 +302,178 @@ class Factory:
             raise ValueError("Artifact is missing or larger than the 8 MiB preview limit")
         return path
 
+    def result_folder(self, run_id, directory):
+        run = self.store.get(run_id)
+        path = Path(directory)
+        if not path.is_absolute():
+            raise ValueError(" ERROR - Result folder must be an absolute path.")
+        path = path.resolve()
+        roots = [self.repo, self.data] + [Path(p).resolve() for p in run["inputs"].get("artifact_roots", [])]
+        if not path.is_dir() or not any(within(path, root) for root in roots):
+            raise ValueError(" ERROR - Result folder is missing or outside approved artifact roots.")
+        return path
+
+    def analysis_eligibility(self, run, result):
+        if run["demo"] or run["inputs"]["execution_mode"] not in {"run_now", "both"}:
+            return "Analysis requires an actually executed workload, not prepare, schedule-only, or demo."
+        if any(run["stage_status"].get(stage) != "finished" for stage in ("execution", "results")):
+            return "Wait for both Execution and Results to finish."
+        if result["completed_iterations"] != result["iterations"]:
+            return "Not all requested iterations have completed."
+        if not set(result["tools"]).intersection({"power_light", "perf_utc"}):
+            return "Analysis requires collected power_light or perf_utc measurements."
+        if any(issue["status"] in {"blocked", "failed"} and issue["stage"] in {"execution", "results"}
+               for issue in run["attention"].values()):
+            return "Resolve the reported execution/results blocker before analysis."
+        return None
+
+    def analyse(self, run_id, result_id):
+        with self.lock:
+            run = self.store.get(run_id)
+            result = next((r for r in run["results"] if r["id"] == result_id), None)
+            if result is None:
+                raise ValueError(" ERROR - Executed result is not registered for this run.")
+            reason = self.analysis_eligibility(run, result)
+            if reason:
+                raise ValueError(" ERROR - " + reason)
+            current = run["analysis"]
+            if current and current["result_id"] == result_id and current["status"] in {"working", "pass", "partial"}:
+                return current
+            if current and current["status"] == "working":
+                raise ValueError(" ERROR - Another result analysis is already working for this run.")
+            if not self.agency or not (self.repo / ".github" / "agents" / "dataanalysis.agent.md").is_file():
+                raise ValueError(" ERROR - Agency or the repository dataanalysis agent is missing.")
+            if any(q["status"] == "pending" for q in self.store.requests(run_id)):
+                raise ValueError(" ERROR - Answer the current agent question before starting analysis.")
+            session = self.sessions.get(run_id)
+            if session and not session.closed and session.turn_lock.locked():
+                raise ValueError(" ERROR - An agent turn is still outstanding; no analysis was injected.")
+            if any(not s.closed and key != run_id for key, s in self.sessions.items()):
+                raise ValueError(" ERROR - Another Agency session is connected; analysis was not started.")
+            folder = self.result_folder(run_id, result["result_dir"])
+            runs = load_helper().discover_runs(
+                folder, result["workload"], result["plan_id"], result["scenario_id"], result["iterations"],
+            )
+            if any(not set(result["tools"]).intersection(r.tools).intersection({"power_light", "perf_utc"}) for r in runs):
+                raise ValueError(" ERROR - Reported tools do not match this invocation's run evidence.")
+            request_id = secrets.token_urlsafe(16)
+            analysis = {"request_id": request_id, "result_id": result_id, "status": "working",
+                        "message": "dataanalysis is analysing the selected existing result folder.", "report": None}
+            self.store.update(run_id, analysis=analysis)
+            self.store.event(run_id, "analysis.started", {"result_id": result_id}, "dataanalysis")
+            connected = session is not None and not session.closed
+            if not connected:
+                session = AgencySession(self, run_id, agent_name="dataanalysis")
+                self.sessions[run_id] = session
+                self.bridge_tokens[run_id] = secrets.token_urlsafe(32)
+            session.analysis_request = request_id
+            prompt = (
+                "Analyse only the selected completed invocation using the repository's named "
+                "dataanalysis custom agent and .github\\agents\\dataanalysis.agent.md. "
+                "If you are the orchestrator, invoke that named agent; pass these exact inputs "
+                "and the factory-ui bridge reporting instructions to it. Do not generate, "
+                "submit, schedule, rerun or change tools/workloads/profiles. Reuse verified "
+                "existing reports with the shared analyze_workload.py helper. Ask for missing "
+                "calculation/dependency inputs through ask_user; do not guess. "
+                "Report the actual manifest using factory-ui analysis_report with this request_id. "
+                "For 1-4 iterations, return per-iteration metric values without percentile plots "
+                "or percentile summaries. For 5 or more iterations, include percentile plots. "
+                "Use the reference workbook's major power and performance metrics, retaining "
+                "all measured metrics and unavailable values. Input data, not shell commands:\n"
+                + json.dumps(dict(result, request_id=request_id), ensure_ascii=False)
+            )
+
+        def begin():
+            try:
+                if not connected:
+                    session.connect()
+                session.prompt(prompt)
+            except (OSError, ValueError, KeyError) as error:
+                self.analysis_failed(run_id, request_id, str(error))
+        threading.Thread(target=begin, daemon=True).start()
+        return analysis
+
+    def analysis_failed(self, run_id, request_id, message):
+        with self.lock:
+            current = self.store.get(run_id)["analysis"]
+            if current and current["request_id"] == request_id and current["status"] == "working":
+                self.store.update(run_id, analysis=dict(current, status="blocked", message=" ERROR - " + message))
+                self.store.event(run_id, "analysis.error", {"message": message}, "dataanalysis")
+
+    def finish_analysis(self, run_id, request_id):
+        self.analysis_failed(run_id, request_id,
+                             "The agent finished without reporting a validated analysis manifest. No workload was rerun.")
+
     def bridge(self, run_id, tool, args):
         if not isinstance(args, dict):
             raise ValueError("Tool arguments must be an object")
         run = self.store.get(run_id)
+        if tool == "execution_result":
+            if run["demo"] or run["inputs"]["execution_mode"] not in {"run_now", "both"}:
+                raise ValueError(" ERROR - This run does not authorize workload execution results.")
+            if args.get("profile") != run["inputs"]["profile"] or args.get("workload") != run["inputs"]["workload_name"]:
+                raise ValueError(" ERROR - Executed result must match the confirmed workload and profile.")
+            for key in ("plan_id", "scenario_id", "iterations", "completed_iterations"):
+                if type(args.get(key)) is not int or args[key] < (0 if key == "completed_iterations" else 1):
+                    raise ValueError(" ERROR - Result identities and counts must be integers.")
+            if args["completed_iterations"] > args["iterations"]:
+                raise ValueError(" ERROR - Completed iterations exceed the requested count.")
+            if args.get("status") not in {"pass", "fail", "terminated", "skipped"} or not args.get("source"):
+                raise ValueError(" ERROR - Result needs terminal workload status and an evidence source.")
+            tools = args.get("tools")
+            if not isinstance(tools, list) or not all(isinstance(t, str) for t in tools):
+                raise ValueError(" ERROR - Actual measurement tools must be a string array.")
+            folder = self.result_folder(run_id, args["result_dir"])
+            result = {key: args[key] for key in (
+                "workload", "profile", "plan_id", "scenario_id", "iterations",
+                "completed_iterations", "status", "source", "tools",
+            )}
+            result.update(result_dir=str(folder), id=identity(
+                f"{args['profile']}|{args['plan_id']}|{args['scenario_id']}"), at=now())
+            with self.lock:
+                current = self.store.get(run_id)
+                if current["analysis"] and current["analysis"]["status"] == "working":
+                    raise ValueError(" ERROR - Cannot change result identity while analysis is working.")
+                existing = next((r for r in current["results"] if r["id"] == result["id"]), None)
+                if existing and any(existing[key] != result[key] for key in ("result_dir", "iterations", "workload")):
+                    raise ValueError(" ERROR - Conflicting executed-result identity.")
+                self.store.update(run_id, results=[r for r in current["results"] if r["id"] != result["id"]] + [result])
+            self.store.event(run_id, "execution.result", result, "workload-execute")
+            return result
+        if tool == "analysis_report":
+            with self.lock:
+                current = self.store.get(run_id)
+                analysis = current["analysis"]
+                if not analysis or analysis["status"] != "working" or args.get("request_id") != analysis["request_id"]:
+                    raise ValueError(" ERROR - Analysis request is stale or does not belong to this run.")
+                result = next(r for r in current["results"] if r["id"] == analysis["result_id"])
+                reason = self.analysis_eligibility(current, result)
+                if reason:
+                    raise ValueError(" ERROR - " + reason)
+                report = read_report(args["manifest"], result, lambda p: self.safe_file(run_id, p))
+                artifacts = []
+                for key in ("excel", "powerpoint", "manifest"):
+                    artifacts.append(self.bridge(run_id, "artifact", {"path": report[key], "kind": "report"}))
+                self.store.update(run_id, analysis=dict(
+                    analysis, status=report["status"], message="Analysis report validated.",
+                    report=present_report(report), artifacts=artifacts,
+                ))
+                self.store.event(run_id, "analysis.completed", {"status": report["status"]}, "dataanalysis")
+            return {"recorded": True, "status": report["status"]}
         if tool == "stage":
             stage, agent, status = args.get("stage"), args.get("agent"), args.get("status")
             if stage not in STAGES or agent not in AGENTS or status not in {
                 "working", "finished", "blocked", "failed",
             }:
                 raise ValueError("Invalid stage/agent/status")
+            if agent == "dataanalysis":
+                if not run["analysis"] or run["analysis"]["status"] != "working":
+                    raise ValueError(" ERROR - No active analysis request for this run.")
+                self.agent_update(run_id, agent, status=status, stage="results")
+                self.store.event(run_id, "analysis.stage", args, agent)
+                if status in {"blocked", "failed"}:
+                    self.analysis_failed(run_id, run["analysis"]["request_id"], args.get("message", "Analysis blocked."))
+                return {"recorded": True}
             if stage in {"generation", "execution"} and status == "working":
                 if any(r["status"] == "pending" for r in self.store.requests(run_id)):
                     raise ValueError("Resolve pending questions before this handoff")
@@ -594,6 +767,10 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("That Agency session is not connected; no work was restarted")
             session.prompt(text)
             self.output(200, {"ok": True})
+        elif route == "/api/analyse" and post:
+            if set(data) != {"run_id", "result_id"}:
+                raise ValueError(" ERROR - Analysis accepts only this run's registered result, not path or target overrides.")
+            self.output(200, app.analyse(data["run_id"], data["result_id"]))
         elif route == "/api/stop" and post:
             session = app.sessions.get(data["run_id"])
             if not session or session.closed:
@@ -606,6 +783,12 @@ class Handler(BaseHTTPRequestHandler):
             if not artifact:
                 raise ValueError("Artifact is not registered for this run")
             path = app.safe_file(run["id"], artifact["path"], limit=artifact["kind"] != "log")
+            if query.get("download") == ["1"]:
+                content = path.read_bytes()
+                self.output(200, content, "application/octet-stream", {
+                    "Content-Disposition": f'attachment; filename="{path.name}"',
+                })
+                return
             size = path.stat().st_size
             with path.open("rb") as stream:
                 if size > MAX_FILE:

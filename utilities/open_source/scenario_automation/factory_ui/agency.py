@@ -11,17 +11,19 @@ from pathlib import Path
 from core import factory_agent
 
 
-def runtime_agent(params, update=None):
+def runtime_agent(params, update=None, default="workload-orchestrator"):
     for source in (params, update or {}):
         agent = source.get("agentId") or source.get("_meta", {}).get("github.com/copilot", {}).get("agentId")
         if isinstance(agent, str) and agent:
             return agent
-    return "workload-orchestrator"
+    return default
 
 
 class AgencySession:
-    def __init__(self, app, run_id):
+    def __init__(self, app, run_id, agent_name="workload-orchestrator"):
         self.app, self.run_id = app, run_id
+        self.agent_name = agent_name
+        self.analysis_request = None
         self.process = None
         self.session_id = None
         self.pending = {}
@@ -71,7 +73,7 @@ class AgencySession:
         home = Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot")
         self.journal_path = home / "session-state" / launch_id / "events.jsonl"
         command = [
-            app.agency, "copilot", "--acp", "--agent", "workload-orchestrator", "--source", "repo",
+            app.agency, "copilot", "--acp", "--agent", self.agent_name, "--source", "repo",
             "--session-id", launch_id,
         ]
         if run["inputs"]["permission_mode"] == "allow-all":
@@ -125,13 +127,15 @@ class AgencySession:
                 "sessionId": self.session_id, "configId": "model", "value": model,
             })
             options = configured.get("configOptions", options)
-        app.store.update(self.run_id, session_id=self.session_id, status="working")
+        app.store.update(self.run_id, session_id=self.session_id)
+        if not self.analysis_request:
+            app.store.update(self.run_id, status="working")
         app.store.event(self.run_id, "runtime.ready", {
             "agentInfo": init.get("agentInfo"), "configOptions": options,
             "agentCapabilities": init.get("agentCapabilities"),
             "cwd": str(app.repo), "requested_permission": run["inputs"]["permission_mode"],
-        }, "workload-orchestrator")
-        self.options(options)
+        }, self.agent_name)
+        self.options(options, self.agent_name)
         self.journal_thread = threading.Thread(target=self.watch_journal, daemon=True)
         self.journal_thread.start()
 
@@ -230,7 +234,8 @@ class AgencySession:
                     entry["event"].set()
         except (OSError, ValueError) as error:
             if not self.closed:
-                self.app.store.event(self.run_id, "runtime.error", {"message": str(error)})
+                self.app.store.event(self.run_id, "analysis.error" if self.analysis_request else "runtime.error",
+                                     {"message": str(error)})
         finally:
             for entry in list(self.pending.values()):
                 entry["response"] = {"error": {"message": "Agency connection closed"}}
@@ -239,7 +244,10 @@ class AgencySession:
             if not self.closed:
                 self.closed = True
                 self.journal_stop.set()
-                self.app.store.update(self.run_id, status="disconnected")
+                if self.analysis_request:
+                    self.app.analysis_failed(self.run_id, self.analysis_request, "Agency connection closed during analysis.")
+                else:
+                    self.app.store.update(self.run_id, status="disconnected")
 
     def read_stderr(self):
         for line in self.process.stderr:
@@ -252,7 +260,7 @@ class AgencySession:
             kind = update.get("sessionUpdate", "update")
             if kind == "agent_thought_chunk":
                 return
-            agent = runtime_agent(params, update)
+            agent = runtime_agent(params, update, self.agent_name)
             self.app.store.event(self.run_id, "acp." + kind, update, agent)
             if kind == "config_option_update":
                 self.options(update.get("configOptions", []), agent)
@@ -264,7 +272,7 @@ class AgencySession:
             if kind == "agent_message_chunk":
                 self.app.agent_update(self.run_id, agent, status="working")
         elif obj["method"] == "github.com/copilot/sessionEvent":
-            agent = runtime_agent(params)
+            agent = runtime_agent(params, default=self.agent_name)
             kind = params.get("type", "event")
             self.app.store.event(self.run_id, kind, params.get("data", {}), agent)
             status = "working" if kind == "assistant.turn_start" else "idle"
@@ -275,7 +283,7 @@ class AgencySession:
     def incoming(self, obj):
         try:
             method, params = obj["method"], obj.get("params", {})
-            params = dict(params, agentId=runtime_agent(params))
+            params = dict(params, agentId=runtime_agent(params, default=self.agent_name))
             name = factory_agent(self.app.store.get(self.run_id)["agents"], params["agentId"])
             if name:
                 params["factoryAgent"] = name
@@ -315,21 +323,28 @@ class AgencySession:
         threading.Thread(target=self._prompt, args=(text,), daemon=True).start()
 
     def _prompt(self, text):
+        analysis_request = self.analysis_request
         try:
-            self.app.store.update(self.run_id, status="working")
+            if not analysis_request:
+                self.app.store.update(self.run_id, status="working")
             self.app.store.event(self.run_id, "user.message", {"text": text})
             result = self.call("session/prompt", {
                 "sessionId": self.session_id, "prompt": [{"type": "text", "text": text}],
             }, timeout=7 * 24 * 3600)
             self.app.store.event(self.run_id, "prompt.completed", result)
-            if not self.closed and not any(r["status"] == "pending" for r in self.app.store.requests(self.run_id)):
+            if analysis_request:
+                self.app.finish_analysis(self.run_id, analysis_request)
+            elif not self.closed and not any(r["status"] == "pending" for r in self.app.store.requests(self.run_id)):
                 self.app.store.update(self.run_id, status="idle")
         except (ValueError, OSError) as error:
-            kind = "runtime.cancelled" if self.stopping else "runtime.error"
+            kind = "analysis.error" if analysis_request else "runtime.cancelled" if self.stopping else "runtime.error"
             self.app.store.event(self.run_id, kind, {"message": str(error)})
-            if not self.closed:
+            if analysis_request:
+                self.app.analysis_failed(self.run_id, analysis_request, str(error))
+            elif not self.closed:
                 self.app.store.update(self.run_id, status="failed")
         finally:
+            self.analysis_request = None
             self.turn_lock.release()
 
     def close(self):
@@ -362,4 +377,7 @@ class AgencySession:
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait(timeout=5)
-        self.app.store.update(self.run_id, status="interrupted")
+        if self.analysis_request:
+            self.app.analysis_failed(self.run_id, self.analysis_request, "Analysis session stopped; remote work was not cancelled.")
+        else:
+            self.app.store.update(self.run_id, status="interrupted")

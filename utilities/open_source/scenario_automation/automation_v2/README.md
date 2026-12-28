@@ -351,7 +351,7 @@ changes.
 | `jobs[].studyType`  | optional | Override the auto-derived `studyType` (default: first non-`Misc` `global:run_type` value found in the testplan). |
 | `jobs[].analysis.enabled` | `false` (absent) | Opt in to Excel/PowerPoint analysis after monitoring, only for individual workload rows with more than 5 iterations. |
 | `jobs[].analysis.pythonPath` | required when enabled and eligible | Absolute real Python executable in a dedicated analysis environment, accessible to the scheduled task identity. |
-| `jobs[].analysis.powerCalculationScript` | required for power data | Absolute path to the user-approved script exposing `calculate_power(csv_file, device_name)`. |
+| `jobs[].analysis.powerCalculationScript` | bundled `utilities\power_calculation.py` | Optional absolute path to a custom script exposing `calculate_power(csv_file, device_name)`; must be accessible to the task identity. |
 | `jobs[].analysis.deviceName` | verified run `dut_type` | Device family accepted by the supplied calculation script; never inferred from an arbitrary profile name. |
 
 ## Repeated-workload dataanalysis
@@ -382,23 +382,47 @@ Install [requirements-analysis.txt](tools/requirements-analysis.txt) in a
 
 Resolve `$analysisPython` from the actual venv location; do not install into a
 shared pyenv version or upgrade its pip. Configure the per-job `analysis` object
-with `enabled: true`, `pythonPath`, and, for power results,
-`powerCalculationScript` plus a verified `deviceName` or run `dut_type`.
+with `enabled: true`, `pythonPath`, and, for power results, a verified
+`deviceName` or run `dut_type`. The bundled
+[power_calculation.py](../../../power_calculation.py) is the default. Set
+`powerCalculationScript` only to select a custom script.
 Validate read/execute/write access under the actual task identity before live
 execution; the interactive user's access does not prove SYSTEM's. Missing
 dependencies fail that job's preflight before submission. No packages, identity,
 permissions, tasks, or live configs are changed automatically.
 
-The supplied power calculation script is authoritative. The helper does not
+The bundled calculation utility preserves the supplied Pantherlake, Cadmus and
+Heracles formulas. Custom scripts remain supported through
+`--power-calculation-script <absolute-script.py>` or the per-job
+`powerCalculationScript` setting. They must expose
+`calculate_power(csv_file, device_name)` returning
+`(soc_power, total_power, memory_power, display_power)` in Watts, using `None`
+for unavailable measurements. Explicit invalid custom paths/scripts fail;
+they are never silently replaced with the default.
+
+The selected power calculation script is authoritative. The helper does not
 substitute the separate extractor/dashboard formulas, which differ for some
 devices. Missing required rails produce unavailable calculations, not zero
 power. Source `*power_light.csv` files are read independently per iteration.
 Performance inputs accept `*perfMetric.csv`, `*PerfMetrics.csv`, and the current
 `perf_utc\*PerfUtcMetrics.csv` format, case-insensitively. Ambiguous source files,
 invalid/nonfinite values, and unsupported devices block analysis.
+When available, include Teams FPS and video dimensions from the existing
+`teams_call_health_info_rollup.csv` parser, with fps/px units and perf_utc evidence.
+Estimated Battery Life uses the existing calculation from actual `Config.csv`
+design capacity divided by the script's per-iteration Total Power, in hours.
+Missing capacity/unsupported power never produces a guessed battery estimate.
+These supplemental source files are included in the manifest's provenance hashes.
 
 Outputs are written **directly in the result folder containing the iteration
 folders**, using `<workload>_plan<PlanID>_scenario<ScenarioID>_analysis`:
+
+Manual analysis (including the Factory UI's Analyse action) accepts any positive
+iteration count: 1-4 produce per-iteration values only, with no percentile charts;
+5 or more include percentile summaries and charts. Short-run Excel omits
+P50/P70/P90/CoV columns, and PowerPoint uses value tables. Corresponding manifest
+statistics are null. Unattended automatic invocation remains more than 5
+iterations per workload row; separate cycles are never pooled.
 
 - `.xlsx`: `Metrics` columns `metric | it1 | ... | itN | P50 | P70 | P90 | CoV`,
   grouped into raw power rails, per-iteration calculated power, and performance
@@ -427,7 +451,8 @@ $arguments = @(
     '--result-dir', $resultFolder, '--workload', $workload, '--profile', $profile,
     '--plan-id', $planId, '--scenario-id', $scenarioId, '--iterations', $iterations
 )
-# For power data, append the verified --power-calculation-script and --device-name.
+# For power data, resolve --device-name if not available in run metadata.
+# Append --power-calculation-script only when selecting a custom script.
 & $analysisPython @arguments
 ```
 

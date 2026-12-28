@@ -136,10 +136,37 @@ class DataanalysisTests(unittest.TestCase):
         self.assertEqual(self.run_analysis(), result)
         self.assertEqual(len(list(self.root.glob("*.xlsx"))), 1)
 
-    def test_five_iterations_do_not_qualify(self):
-        with self.assertRaisesRegex(ValueError, "more than 5"):
-            self.run_analysis(iterations=5)
+    def test_invalid_iteration_counts_are_rejected(self):
+        for count in (0, -1, True):
+            with self.subTest(count=count), self.assertRaisesRegex(ValueError, "positive integer"):
+                self.run_analysis(iterations=count)
         self.assertFalse(list(self.root.glob("*.xlsx")))
+
+    def test_short_runs_have_iteration_values_only_and_five_runs_have_plots(self):
+        for count in (1, 4, 5):
+            with self.subTest(count=count):
+                root = self.root / f"count_{count}"
+                root.mkdir()
+                for number in range(count):
+                    directory = self.make_run(number, root=root)
+                    log = directory / "hobl.log"
+                    log.write_text(log.read_text().replace("iterations = 6", f"iterations = {count}"))
+                result = self.run_analysis(root=root, iterations=count)
+                validate_result(result)
+                self.assertEqual(result["status"], "pass")
+                workbook, rows = self.workbook_rows(result["excel"])
+                columns = count + (5 if count >= 5 else 1)
+                self.assertEqual(workbook["Metrics"].max_column, columns)
+                self.assertEqual(rows["pm_emi_soc (W)"][1:count + 1], tuple(range(1, count + 1)))
+                slides = Presentation(result["powerpoint"]).slides
+                charts = [shape for slide in slides for shape in slide.shapes if shape.has_chart]
+                self.assertEqual(len(charts), result["metricCount"] if count >= 5 else 0)
+                if count < 5:
+                    self.assertFalse(any(result["metrics"][0][key] is not None
+                                         for key in ("P50", "P70", "P90", "CoV")))
+                    self.assertNotIn("P50", rows["metric"])
+                else:
+                    self.assertEqual(rows["metric"][-4:], ("P50", "P70", "P90", "CoV"))
 
     def test_performance_only_runs_do_not_require_power_calculations(self):
         for directory in sorted(self.root.glob("sample_*")):
@@ -455,6 +482,66 @@ class DataanalysisTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         validate_result(json.loads(completed.stdout))
         self.assertIn("calculation notice", completed.stderr)
+
+    def test_actual_battery_capacity_and_teams_units_are_preserved(self):
+        for directory in sorted(self.root.glob("sample_*")):
+            (directory / "Config.csv").write_text(
+                "Battery Total Designed Capacity (Wh),64\n", encoding="utf-8")
+            (directory / "teams_call_health_info_rollup.csv").write_text(
+                "Video Sent frame rate,29.5 fps\nVideo Sent Resolution,960 x 540 px\n", encoding="utf-8")
+        result = self.run_analysis()
+        self.assertEqual(result["status"], "pass")
+        metrics = {m["name"]: m for m in result["metrics"]}
+        self.assertEqual(metrics["Battery Life"]["unit"], "hrs")
+        self.assertEqual(metrics["Battery Life"]["values"], [64 / value for value in range(10, 16)])
+        self.assertEqual(metrics["teams_fps"]["unit"], "fps")
+        self.assertEqual(metrics["teams_fps"]["values"], [29.5] * 6)
+        self.assertEqual(metrics["teams_video_resolution_width"]["unit"], "px")
+        self.assertEqual(metrics["teams_video_resolution_height"]["values"], [540] * 6)
+        self.assertTrue(any(name.endswith("Config.csv") for name in result["context"]["sources"]))
+        self.assertTrue(any(name.endswith("teams_call_health_info_rollup.csv") for name in result["context"]["sources"]))
+
+    def test_bundled_power_script_is_default_and_custom_override_still_wins(self):
+        from utilities.power_calculation import calculate_power
+
+        default = self.run_analysis(power_script=None)
+        self.assertEqual(default["status"], "pass")
+        self.assertEqual(Path(default["context"]["powerCalculationScript"]).name, "power_calculation.py")
+        soc = next(metric for metric in default["metrics"] if metric["name"] == "SoC Power")
+        self.assertEqual(soc["values"], [1, 2, 3, 4, 5, 6])
+        custom = self.run_analysis()
+        self.assertEqual(custom["context"]["powerCalculationScript"], str(self.script))
+        self.assertEqual(next(metric for metric in custom["metrics"] if metric["name"] == "SoC Power")["values"],
+                         [2, 4, 6, 8, 10, 12])
+        with self.assertRaises(FileNotFoundError):
+            self.run_analysis(power_script=self.root / "missing_custom.py")
+
+        rails = self.root / "device_rails.csv"
+        for device, content, expected in (
+            ("Pantherlake", "pm_emi_cpu_a,2\npm_emi_cpu_b,3\npm_emi_system_bat,10\n"
+             "pm_emi_memory_vdd2h,1\npm_emi_display_backlight,2\npm_emi_display_3p3v_panel,0.5\n",
+             (5, 10, 1, 2.5)),
+            ("Cadmus", "pm_emi_sys_1a,4\npm_emi_sys_1b,6\npm_emi_lpddr_vdd2h_1p08v,1\n"
+             "pm_emi_sys,12\npm_emi_display_bklt,2\npm_emi_display_panel_3p3v,0.5\n",
+             (7.68, 12, 1, 2.5)),
+            ("Heracles", "pm_emi_soc,3\npm_emi_system,7\n", (3, 7, None, None)),
+        ):
+            with self.subTest(device=device):
+                rails.write_text(content, encoding="utf-8")
+                result = calculate_power(rails, device)
+                for actual, value in zip(result, expected):
+                    if value is None:
+                        self.assertIsNone(actual)
+                    else:
+                        self.assertAlmostEqual(actual, value)
+        rails.write_text("pm_emi_system,7\n", encoding="utf-8")
+        self.assertEqual(calculate_power(rails, "Heracles"), (None, 7, None, None))
+        with self.assertRaisesRegex(ValueError, "Unknown device"):
+            calculate_power(rails, "unsupported")
+        for content in ("pm_emi_soc,3\npm_emi_soc,4\n", "pm_emi_soc,nan\n"):
+            rails.write_text(content, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                calculate_power(rails, "Heracles")
 
 
 if __name__ == "__main__":

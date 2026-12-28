@@ -66,6 +66,55 @@ bootstraps an HttpOnly, SameSite session cookie. The host binds only to
    automatically when reported. Manual CSV loading is labeled separately.
    Metric names, original order, repeated occurrences and milliseconds are
    preserved. Invalid/nonfinite/negative rows produce warnings, not zeros.
+6. **Analyse:** the executed-result box and Results Analysis page offer an
+   **Analyse** button after both Execution and Results report completion.
+   Workload-execute must publish each actual invocation through `execution_result`
+   with its workload/profile/PlanID/ScenarioID, core iteration count, observed
+   completed count, collected tools, parent result folder and evidence source.
+   Select a specific invocation when there are multiple cycles; they are never
+   pooled or replaced with the newest folders. Prepare, schedule-only, demo,
+   incomplete runs and missing power_light/perf_utc
+   evidence cannot start analysis.
+
+The click invokes the repository's **dataanalysis** agent (through an idle
+orchestrator session, or directly in a fresh analysis-only session if disconnected).
+It uses the existing shared analysis helper and never submits or reruns workloads.
+Double clicks reuse the pending request. Dependency/calculation questions stay in
+the same run workspace; use **Answer analysis question** to open them.
+
+Power analysis uses the bundled
+[power_calculation.py](../../../power_calculation.py) by default; no operator
+Desktop/OneDrive script is required. A custom `power_calculation_script` can be
+supplied to the agent when needed, and is passed to the shared helper's
+`--power-calculation-script` override. Device-family metadata is still required.
+
+The agent returns the saved manifest through `analysis_report`. Before display,
+the host checks the exact selected invocation, per-iteration provenance,
+source/report hashes, and Excel/PowerPoint locations inside the approved result
+folder. Missing or invalid reports are explicitly blocked, not treated as success.
+The actual result folder must be an approved artifact root (or inside the repository
+or UI data directory). No broad drive approval or remote document-state checks
+are introduced. Older runs without an explicit invocation report cannot be
+automatically mapped by timestamps; have workload-execute report their identity.
+
+For **1-4 iterations**, the UI displays only the specified metrics' per-iteration
+values (`it1` through `itN`), without percentile summaries or plots.
+For **5 or more iterations**, it displays P50/P70/P90, CoV, n/N and percentile
+plots for the important power and performance
+metrics from the supplied consumer-multitasker reference: SoC, Memory, Display,
+System Power and Battery Life; Office launches, Edge launch/page load, Start launch,
+File Explorer, Snipping Tool, Type-to-Search, Search Full Activation, Explorer
+Input Delay, and Teams FPS/video dimensions. Missing names show **Unavailable**.
+Original metric names/occurrences are retained; all other measured metrics remain
+available in an expandable section. The reference's numeric measurements and
+battery capacity are not copied into reports.
+
+For 5 or more iterations, percentile plots use measured iteration values, inclusive interpolation over
+0-100, raw observations, retained IQR outliers and P50/P70/P90 markers. Power,
+milliseconds, fps, pixels and estimated battery hours retain their own units.
+The Excel, editable PowerPoint and JSON report are downloadable from the result
+box and stay in the actual result folder. Analysis status remains independent
+from workload status. Restarting the host never replays an analysis request.
 
 One live Agency session is supported at a time. Stop it before another real run.
 The history list shows the most recent 200 runs; older records remain in SQLite.

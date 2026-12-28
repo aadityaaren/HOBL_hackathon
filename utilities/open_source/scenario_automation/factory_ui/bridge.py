@@ -31,6 +31,20 @@ TOOLS = [
         "cycle": {"type": "string"}, "iterations": {"type": "string"},
         "source": {"type": "string"}, "results_dir": {"type": "string"},
     }, ["profile", "status", "source"]),
+    ("execution_result", "Report one actual completed workload invocation, never pooled cycles or inferred success. "
+     "result_dir is the parent folder containing this invocation's iterations; completed_iterations must be observed.", {
+        "workload": {"type": "string"}, "profile": {"type": "string"},
+        "plan_id": {"type": "integer"}, "scenario_id": {"type": "integer"},
+        "iterations": {"type": "integer"}, "completed_iterations": {"type": "integer"},
+        "tools": {"type": "array", "items": {"type": "string"}},
+        "status": {"type": "string", "enum": ["pass", "fail", "terminated", "skipped"]},
+        "result_dir": {"type": "string"}, "source": {"type": "string"},
+    }, ["workload", "profile", "plan_id", "scenario_id", "iterations",
+        "completed_iterations", "tools", "status", "result_dir", "source"]),
+    ("analysis_report", "Report the existing shared-helper JSON manifest for the active Analyse request. "
+     "The host validates invocation identity, source/output hashes, Excel and PowerPoint locations before display.", {
+        "request_id": {"type": "string"}, "manifest": {"type": "string"},
+    }, ["request_id", "manifest"]),
 ]
 
 

@@ -36,6 +36,7 @@ RESULT_FIELDS = {
     "tools", "metricCount", "metrics", "issues", "excel", "powerpoint",
     "manifest", "outputHashes",
 }
+DEFAULT_POWER_CALCULATION_SCRIPT = Path(__file__).resolve().parents[5] / "utilities" / "power_calculation.py"
 
 
 @dataclass
@@ -91,7 +92,8 @@ def metric_record(metric: Metric) -> dict:
         "values": metric.values,
         "validSamples": sum(value is not None for value in metric.values),
         "requestedSamples": len(metric.values),
-        **dict(zip(("P50", "P70", "P90", "CoV"), summarize(metric.values))),
+        **dict(zip(("P50", "P70", "P90", "CoV"),
+                   summarize(metric.values) if len(metric.values) >= 5 else [None] * 4)),
     }
 
 
@@ -113,7 +115,8 @@ def validate_metric(record: dict) -> None:
             record["requestedSamples"] != len(values) or
             record["validSamples"] != sum(value is not None for value in values)):
         raise ValueError("Metric sample counts do not match its values.")
-    if [record[key] for key in ("P50", "P70", "P90", "CoV")] != summarize(values):
+    expected_stats = summarize(values) if len(values) >= 5 else [None] * 4
+    if [record[key] for key in ("P50", "P70", "P90", "CoV")] != expected_stats:
         raise ValueError("Metric statistics do not match its values.")
     if any(record[key] is not None and type(record[key]) not in (int, float)
            for key in ("P50", "P70", "P90", "CoV")):
@@ -181,7 +184,7 @@ def validate_result(result: dict) -> None:
         if (not isinstance(context["workload"], str) or
                 not re.fullmatch(r"[a-zA-Z0-9_]+", context["workload"]) or
                 any(type(context[key]) is not int or context[key] < 1 for key in ("planId", "scenarioId")) or
-                type(context["iterations"]) is not int or context["iterations"] <= 5 or
+                type(context["iterations"]) is not int or context["iterations"] < 1 or
                 context["iterations"] != counts["requested"] or
                 any(counts[key] is None for key in COUNT_FIELDS) or
                 counts["completed"] != counts["requested"]):
@@ -429,6 +432,7 @@ def collect_metrics(runs: list[Run], power_script: Optional[Path],
     sources = []
     collected: dict[tuple[str, str, int], list[Optional[float]]] = {}
     counts: dict[tuple[str, str], int] = {}
+    units: dict[tuple[str, str], str] = {}
     for index, run in enumerate(runs):
         groups: dict[str, list[tuple[str, Optional[float]]]] = {}
         if run.status != "PASS":
@@ -449,6 +453,46 @@ def collect_metrics(runs: list[Run], power_script: Optional[Path],
                     raise ValueError("Power data requires an accessible --power-calculation-script.")
                 device = device_name or run.parameters.get("dut_type", "")
                 groups[GROUPS[1]] = derived_power(path, values, power_script, device, issues)
+        repository = str(Path(__file__).resolve().parents[5])
+        if repository not in sys.path:
+            sys.path.append(repository)
+        if GROUPS[1] in groups:
+            config = next((path for path in run.directory.iterdir()
+                           if path.name.casefold() == "config.csv"), None)
+            if config is not None:
+                from utilities.extractor.power_calculate import calculate_battery_life_hr
+
+                sources.append(config)
+                raw = read_pairs(config)
+                capacity = raw.get("Battery Total Designed Capacity (Wh)")
+                total = dict(groups[GROUPS[1]]).get("Total Power")
+                if capacity is not None:
+                    value = float(capacity)
+                    if not math.isfinite(value) or value <= 0:
+                        raise ValueError(f"Invalid battery design capacity: {config}")
+                    if total is not None and total > 0:
+                        battery = calculate_battery_life_hr(run.directory, total)
+                        groups[GROUPS[1]].append(("Battery Life", battery))
+                        units[GROUPS[1], "Battery Life"] = "hrs"
+        team_file = run.directory / "teams_call_health_info_rollup.csv"
+        if "perf_utc" in run.tools and team_file.is_file():
+            from utilities.extractor.parsers import parse_teams_call_health
+
+            sources.append(team_file)
+            teams = parse_teams_call_health(run.directory)
+            expected = read_pairs(team_file)
+            for key, required in (
+                    ("Video Sent frame rate", {"teams_fps"}),
+                    ("Video Sent Resolution", {"teams_video_resolution_width", "teams_video_resolution_height"})):
+                if (any(name.casefold() == key.casefold() for name in expected) and
+                        not required.issubset({metric["name"] for metric in teams})):
+                    issues.append(f"it{index + 1}: invalid Teams call-health measurements for {key}.")
+            for metric in teams:
+                value = metric["value"]
+                if not math.isfinite(value) or value < 0:
+                    raise ValueError(f"Invalid Teams call-health value: {team_file}")
+                groups.setdefault(GROUPS[2], []).append((metric["name"], value))
+                units[GROUPS[2], metric["name"]] = metric["unit"]
         for group, values in groups.items():
             occurrences: Counter[str] = Counter()
             for name, value in values:
@@ -467,11 +511,11 @@ def collect_metrics(runs: list[Run], power_script: Optional[Path],
             if label in names:
                 raise ValueError(f"Ambiguous metric label in {group}: {label}")
             names.add(label)
-            unit = "ms" if group == GROUPS[2] else "W"
+            unit = units.get((group, name), "ms" if group == GROUPS[2] else "W")
             metrics.append(Metric(group, label, unit, values))
             if any(value is None for value in values):
                 issues.append(f"{group} / {label}: incomplete iteration coverage.")
-            if summarize(values)[3] is None:
+            if len(runs) >= 5 and summarize(values)[3] is None:
                 issues.append(f"{group} / {label}: CoV unavailable (no data or zero mean).")
     if not metrics:
         raise ValueError("No usable power_light or perf_utc metrics for this invocation.")
@@ -500,8 +544,9 @@ def write_excel(path: Path, metrics: list[Metric], runs: list[Run],
     if sheet is None:
         raise ValueError("Excel workbook has no active worksheet.")
     sheet.title = "Metrics"
+    show_percentiles = len(runs) >= 5
     sheet.append(["metric", *[f"it{i + 1}" for i in range(len(runs))],
-                  "P50", "P70", "P90", "CoV"])
+                  *(("P50", "P70", "P90", "CoV") if show_percentiles else ())])
     previous_group = ""
     for metric in metrics:
         if metric.group != previous_group:
@@ -510,10 +555,11 @@ def write_excel(path: Path, metrics: list[Metric], runs: list[Run],
             sheet.append([metric.group])
             sheet.cell(sheet.max_row, 1).font = Font(bold=True)
             previous_group = metric.group
-        sheet.append([None, *metric.values, *summarize(metric.values)])
+        sheet.append([None, *metric.values, *(summarize(metric.values) if show_percentiles else [])])
         excel_text(sheet.cell(sheet.max_row, 1), f"{metric.name} ({metric.unit})")
-        sheet.cell(sheet.max_row, len(runs) + 5).number_format = "0.00%"
-        for cell in list(sheet[sheet.max_row])[1:-1]:
+        if show_percentiles:
+            sheet.cell(sheet.max_row, len(runs) + 5).number_format = "0.00%"
+        for cell in list(sheet[sheet.max_row])[1:len(runs) + (4 if show_percentiles else 1)]:
             cell.number_format = "0.000000"
     sheet.freeze_panes = "B2"
     sheet.column_dimensions["A"].width = 65
@@ -553,10 +599,11 @@ def write_excel(path: Path, metrics: list[Metric], runs: list[Run],
         notes.append([key, None])
         excel_text(notes.cell(notes.max_row, 2), str(value))
     for value in [
-        "Percentiles: inclusive linear interpolation, position=(n-1)*p.",
-        "CoV: population standard deviation / absolute mean, displayed as percent.",
+        "Percentiles: inclusive linear interpolation, position=(n-1)*p." if show_percentiles
+        else "Per-iteration values only; percentile summaries and plots require 5 or more iterations.",
+        "CoV: population standard deviation / absolute mean, displayed as percent." if show_percentiles else "",
         "Missing/failed values are blank and excluded; zero-mean CoV is blank.",
-        "Outliers are highlighted, never removed. Units: power W; UTC durations ms.",
+        "Outliers are highlighted, never removed. Units: power W; UTC durations ms; battery hrs; Teams fps/px.",
         *issues,
     ]:
         notes.append([None])
@@ -564,7 +611,7 @@ def write_excel(path: Path, metrics: list[Metric], runs: list[Run],
     workbook.save(path)
     with path.open("rb") as stream:
         verified = load_workbook(stream, read_only=True, data_only=True)
-        if verified["Metrics"].max_column != len(runs) + 5:
+        if verified["Metrics"].max_column != len(runs) + (5 if show_percentiles else 1):
             raise ValueError("Excel output has an unexpected iteration-column count.")
         verified.close()
 
@@ -580,21 +627,34 @@ def write_powerpoint(path: Path, metrics: list[Metric], iterations: int,
     presentation = Presentation()
     presentation.slide_width = Inches(13.333)
     presentation.slide_height = Inches(7.5)
+    show_percentiles = iterations >= 5
     overview = presentation.slides.add_slide(presentation.slide_layouts[1])
-    overview.shapes.title.text = f"{context['workload']} - percentile analysis"
+    overview.shapes.title.text = f"{context['workload']} - " + (
+        "percentile analysis" if show_percentiles else "per-iteration metrics")
     overview.placeholders[1].text = (
         f"Plan {context['planId']} / Scenario {context['scenarioId']}\n"
         f"{iterations} iterations; {len(metrics)} metrics\n"
         f"Status: {'partial' if issues else 'pass'}; {len(issues)} data-quality notes\n"
-        "P50 / P70 / P90: inclusive linear interpolation\n"
-        "CoV: population standard deviation / absolute mean\n"
-        "Outliers: 1.5 x IQR; retained in all statistics\n"
+        + ("P50 / P70 / P90: inclusive linear interpolation\n"
+           "CoV: population standard deviation / absolute mean\n"
+           "Outliers: 1.5 x IQR; retained in all statistics\n" if show_percentiles
+           else "Per-iteration values only; no percentile plots for fewer than 5 iterations.\n") +
         "See the Excel Sources and Notes sheets for provenance and missing values."
     )
     for metric in metrics:
         values = [value for value in metric.values if value is not None]
         slide = presentation.slides.add_slide(presentation.slide_layouts[5])
         slide.shapes.title.text = f"{metric.group}: {metric.name}"
+        if not show_percentiles:
+            table = slide.shapes.add_table(
+                2, iterations + 1, Inches(0.5), Inches(2), Inches(12.3), Inches(1.5),
+            ).table
+            table.cell(0, 0).text = f"Metric ({metric.unit})"
+            table.cell(1, 0).text = metric.name
+            for index, value in enumerate(metric.values, 1):
+                table.cell(0, index).text = f"it{index}"
+                table.cell(1, index).text = f"{value:.6g}" if value is not None else "Unavailable"
+            continue
         if not values:
             slide.shapes.add_textbox(Inches(1), Inches(2), Inches(11), Inches(2)).text = (
                 "No valid values; see Excel Notes. No percentile curve was fabricated."
@@ -653,8 +713,8 @@ def write_powerpoint(path: Path, metrics: list[Metric], iterations: int,
 def analyze(root: Path, workload: str, plan_id: int, scenario_id: int,
             iterations: int, power_script: Optional[Path] = None,
             device_name: str = "", profile: str = "") -> dict:
-    if iterations <= 5:
-        raise ValueError("Automatic dataanalysis requires more than 5 iterations.")
+    if type(iterations) is not int or iterations < 1:
+        raise ValueError("Dataanalysis requires a positive integer iteration count.")
     if plan_id < 1 or scenario_id < 1 or not re.fullmatch(r"[a-zA-Z0-9_]+", workload):
         raise ValueError("Invalid workload, PlanID, or ScenarioID.")
     root = root.resolve(strict=True)
@@ -668,6 +728,8 @@ def analyze(root: Path, workload: str, plan_id: int, scenario_id: int,
         pass
     try:
         runs = discover_runs(root, workload, plan_id, scenario_id, iterations)
+        if power_script is None and any("power_light" in run.tools for run in runs):
+            power_script = DEFAULT_POWER_CALCULATION_SCRIPT.resolve(strict=True)
         devices = {run.parameters["dut_type"] for run in runs if run.parameters.get("dut_type")}
         if len(devices) > 1:
             raise ValueError("Device metadata differs between iterations.")
@@ -720,8 +782,8 @@ def analyze(root: Path, workload: str, plan_id: int, scenario_id: int,
                        **{key: sum(run.status == status for run in runs)
                           for key, status in (("passed", "PASS"), ("failed", "FAIL"),
                                               ("terminated", "TERMINATED"), ("skipped", "SKIPPED"))}},
-            "tools": sorted({"power_light" if source.name.lower().endswith("power_light.csv")
-                             else "perf_utc" for source in sources}),
+            "tools": sorted({metric for metric, group in (("power_light", GROUPS[0]), ("perf_utc", GROUPS[2]))
+                             if any(m.group == group for m in metrics)}),
             "excel": str(excel), "powerpoint": str(powerpoint), "manifest": str(manifest),
             "metricCount": len(metrics), "metrics": [metric_record(metric) for metric in metrics],
         })
@@ -965,6 +1027,8 @@ def compare(baseline_manifest: Path, candidate_manifest: Path) -> dict:
     baseline = load_analysis_manifest(baseline_manifest)
     candidate = load_analysis_manifest(candidate_manifest)
     before, after = baseline["context"], candidate["context"]
+    if min(before["iterations"], after["iterations"]) < 5:
+        raise ValueError("Percentile comparisons require 5 or more iterations in each invocation.")
     if before["workload"] != after["workload"]:
         raise ValueError("Comparison requires the same workload in both selected manifests.")
     if (before["planId"], before["scenarioId"]) == (after["planId"], after["scenarioId"]):
@@ -1073,7 +1137,8 @@ def main() -> int:
     parser.add_argument("--plan-id", type=int)
     parser.add_argument("--scenario-id", type=int)
     parser.add_argument("--iterations", type=int)
-    parser.add_argument("--power-calculation-script", type=Path)
+    parser.add_argument("--power-calculation-script", type=Path,
+                        help="Custom power script; defaults to the repository utilities\\power_calculation.py for power data.")
     parser.add_argument("--device-name", default="")
     parser.add_argument("--profile", default="")
     parser.add_argument("--baseline-manifest", type=Path)
