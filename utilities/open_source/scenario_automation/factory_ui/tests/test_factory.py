@@ -219,6 +219,29 @@ class SpecTests(Fixture):
 
 
 class MetricsAndStoreTests(Fixture):
+    def test_run_history_includes_more_than_200_runs(self):
+        run = self.run_record()
+        with self.app.store.lock:
+            for index in range(201):
+                copy = dict(run, id=f"history-{index}")
+                self.app.store.db.execute("INSERT INTO runs VALUES (?,?)", (copy["id"], json.dumps(copy)))
+            self.app.store.db.commit()
+        self.assertEqual(len(self.app.store.runs()), 202)
+
+    def test_analysis_json_is_not_a_duration_csv(self):
+        content = json.dumps({"schemaVersion": 1, "kind": "analysis", "metrics": []}, indent=2)
+        with self.assertRaisesRegex(ValueError, "report, not a duration CSV"):
+            parse_metrics(content)
+        run = self.run_record()
+        path = self.repo / "analysis.json"
+        path.write_text(content)
+        with self.assertRaisesRegex(ValueError, "duration CSV"):
+            self.app.bridge(run["id"], "artifact", {"path": str(path), "kind": "metrics"})
+        self.assertEqual(self.app.store.get(run["id"])["artifacts"], [])
+        self.assertEqual(self.app.bridge(run["id"], "artifact", {
+            "path": str(path), "kind": "report",
+        })["kind"], "report")
+
     def test_metrics_occurrences_partial_and_nonfinite(self):
         parsed = parse_metrics('\ufeffLaunch,125\nLaunch,140\nbad,NaN\nbad,inf\nnegative,-2\nheader,duration\n"incomplete')
         self.assertEqual([r["occurrence"] for r in parsed["metrics"]], [1, 2])
@@ -386,6 +409,24 @@ class AttentionTests(Fixture):
 
 
 class TransportTests(Fixture):
+    def test_completed_analysis_session_shutdown_preserves_workload_status(self):
+        for action in ("stop", "disconnect"):
+            with self.subTest(action=action):
+                run = self.run_record()
+                self.app.store.update(run["id"], status="finished")
+                session = AgencySession(self.app, run["id"], agent_name="dataanalysis")
+                self.assertIsNone(session.analysis_request)
+                if action == "stop":
+                    session.close()
+                else:
+                    class Process:
+                        stdout = io.StringIO("")
+                    session.process = Process()
+                    session.read_stdout()
+                current = self.app.store.get(run["id"])
+                self.assertEqual(current["status"], "finished")
+                self.assertEqual(current["attention"], {})
+
     def test_acp_form_and_permission_response_routing(self):
         run = self.run_record()
         session = AgencySession(self.app, run["id"])
@@ -599,12 +640,11 @@ class AnalysisTests(Fixture):
     def test_completion_threshold_and_measurement_gates(self):
         run, result = self.executed_result()
         self.app.agency = "mock-agency"
-        with self.assertRaisesRegex(ValueError, "both Execution and Results"):
-            self.app.analyse(run["id"], result["id"])
         self.finish_stages(run)
         current = self.app.store.get(run["id"])
         for changes, reason in (
             ({"completed_iterations": 5}, "Not all"),
+            ({"status": "running"}, "Not all"),
             ({"tools": ["run_report"]}, "power_light"),
         ):
             self.assertIn(reason, self.app.analysis_eligibility(current, result | changes))
@@ -617,6 +657,35 @@ class AnalysisTests(Fixture):
         (Path(result["result_dir"]) / "sample_workload_005" / ".RUNNING").touch()
         with self.assertRaisesRegex(ValueError, "still active"):
             self.app.analyse(run["id"], result["id"])
+
+    def test_completed_results_are_analysed_despite_blocked_reporting(self):
+        run, result = self.executed_result()
+        self.app.bridge(run["id"], "stage", {
+            "agent": "workload-execute", "stage": "execution", "status": "finished",
+        })
+        self.app.bridge(run["id"], "stage", {
+            "agent": "workload-execute", "stage": "results", "status": "blocked",
+            "message": "Reporting is blocked even though results were collected.",
+        })
+        self.app.agency = "mock-agency"
+        with patch("server.AgencySession") as transport:
+            session = transport.return_value
+            session.closed = False
+            session.turn_lock.locked.return_value = False
+            analysis = self.app.analyse(run["id"])
+            report = self.report(result)
+            self.app.bridge(run["id"], "analysis_report", {
+                "request_id": analysis["request_id"], "manifest": report["manifest"],
+            })
+        current = self.app.store.get(run["id"])
+        self.assertEqual(current["analysis"]["status"], "pass")
+        self.assertEqual(current["stage_status"]["results"], "blocked")
+        self.assertEqual(current["attention"]["workload-execute:results"]["status"], "blocked")
+
+    def test_completed_results_do_not_depend_on_execution_stage_reporting(self):
+        run, result = self.executed_result()
+        self.app.store.update(run["id"], stage_status={"execution": "working"})
+        self.assertIsNone(self.app.analysis_eligibility(self.app.store.get(run["id"]), result))
 
     def test_click_launches_dataanalysis_once_and_preserves_workload_state(self):
         run, result = self.executed_result()
@@ -640,9 +709,73 @@ class AnalysisTests(Fixture):
             self.assertIn(result["result_dir"].replace("\\", "\\\\"), prompt)
             self.assertIn("analysis_report", prompt)
             self.assertIn('"scenario_id": 51', prompt)
+            self.assertIn(json.dumps(self.app.python), prompt)
+            self.assertIn("--check-dependencies", prompt)
+            self.assertIn("Do not install into or modify that environment", prompt)
             self.assertEqual(self.app.store.get(run["id"])["stage_status"]["execution"], "finished")
 
-    def test_report_identity_hashes_and_major_percentiles(self):
+    def test_all_reported_triggers_are_required_and_validated_as_one_report(self):
+        run, first = self.executed_result()
+        self.finish_stages(run)
+        self.app.agency = "mock-agency"
+        self.app.store.update(run["id"], inputs=dict(run["inputs"], execution_mode="run_now",
+                                                      iterations=6, runs_per_trigger=2))
+        with self.assertRaisesRegex(ValueError, "Expected 2 reported trigger results"):
+            self.app.analyse(run["id"])
+        root = Path(first["result_dir"])
+        for number in range(12):
+            directory = root / f"sample_workload_{number:03d}"
+            if number >= 6:
+                directory.mkdir()
+                (directory / "hobl.log").write_text(
+                    "Override - global : dashboard_plan_id = 42\n"
+                    "Override - global : dashboard_scenario_id = 52\n"
+                    "Override - global : iterations = 6\n"
+                    "Override - global : tools = perf_utc\n", encoding="utf-8")
+                (directory / "run_info.csv").write_text("Scenario,sample_workload\n", encoding="utf-8")
+                (directory / ".PASS").touch()
+            perf = directory / "perf_utc"
+            perf.mkdir()
+            (perf / "sample_PerfUtcMetrics.csv").write_text(
+                f"Duration,Metric\n{number + 1},launch\n", encoding="utf-8")
+        second = self.app.bridge(run["id"], "execution_result", {
+            key: value for key, value in (first | {"plan_id": 42, "scenario_id": 52}).items()
+            if key not in {"id", "at"}
+        })
+        results = [first, second]
+        with patch("server.AgencySession") as transport:
+            session = transport.return_value
+            session.closed = False
+            session.turn_lock.locked.return_value = False
+            analysis = self.app.analyse(run["id"])
+            self.assertEqual(analysis["result_ids"], [first["id"], second["id"]])
+            self.assertEqual(self.app.analyse(run["id"])["request_id"], analysis["request_id"])
+            for _ in range(50):
+                if session.prompt.called:
+                    break
+                time.sleep(0.01)
+            self.assertIn("--invocations-json", session.prompt.call_args.args[0])
+
+        identities = [{key: item[key] for key in
+                       ("result_dir", "workload", "profile", "plan_id", "scenario_id", "iterations")}
+                      for item in results]
+        report = load_helper().analyze(root, first["workload"], 41, 51, 12,
+                                       profile=first["profile"], invocations=identities)
+        self.app.bridge(run["id"], "analysis_report", {
+            "request_id": analysis["request_id"], "manifest": report["manifest"],
+        })
+        displayed = self.app.store.get(run["id"])["analysis"]["report"]
+        metric = next(item for item in displayed["metrics"] if item["name"] == "launch")
+        self.assertEqual(metric["values"], list(range(1, 13)))
+        self.assertEqual(metric["P50"], 6.5)
+        self.assertEqual(metric["P70"], 8.7)
+        self.assertEqual(metric["P90"], 10.9)
+        self.assertEqual(len(displayed["charts"]), 1)
+        with self.assertRaisesRegex(ValueError, "trigger identities"):
+            read_report(report["manifest"], [first, second | {"plan_id": 43}],
+                        lambda p: self.app.safe_file(run["id"], p))
+
+    def test_report_identity_hashes_and_collected_percentiles(self):
         run, result = self.executed_result()
         self.finish_stages(run)
         analysis = {"request_id": "request-1", "result_id": result["id"], "status": "working", "report": None}
@@ -657,10 +790,10 @@ class AnalysisTests(Fixture):
         chart = current["analysis"]["report"]["charts"][0]
         self.assertEqual(chart["curve"][70], [70, 4.5])
         self.assertEqual(len(chart["observations"]), 6)
-        major = current["analysis"]["report"]["majorMetrics"]
-        self.assertEqual(next(m for m in major if m["label"] == "Office-Word-Boot v2")["P90"], 5.5)
-        self.assertFalse(next(m for m in major if m["label"] == "Office-Outlook-Boot v2")["available"])
-        self.assertEqual(next(m for m in major if m["label"] == "Teams FPS")["unit"], "fps")
+        metrics = current["analysis"]["report"]["metrics"]
+        self.assertEqual(next(m for m in metrics if m["name"] == "Office-Word-Boot v2")["P90"], 5.5)
+        self.assertNotIn("Office-Outlook-Boot v2", [m["name"] for m in metrics])
+        self.assertEqual(next(m for m in metrics if m["name"] == "Teams FPS")["unit"], "fps")
         with self.assertRaisesRegex(ValueError, "identity"):
             read_report(report["manifest"], result | {"scenario_id": 99},
                         lambda p: self.app.safe_file(run["id"], p))
@@ -679,9 +812,61 @@ class AnalysisTests(Fixture):
                     "status": "pass", "workloadStatus": "pass", "tools": ["perf_utc"], "issues": [],
                 }
                 presented = present_report(report)
-                selected = next(m for m in presented["majorMetrics"] if m["label"] == "Office-Word-Boot v2")
+                selected = next(m for m in presented["metrics"] if m["name"] == "Office-Word-Boot v2")
                 self.assertEqual(selected["values"], list(range(1, count + 1)))
                 self.assertEqual(len(presented["charts"]), 1 if count >= 5 else 0)
+
+    def test_presentation_includes_all_measured_groups_and_preserves_partial_coverage(self):
+        helper = load_helper()
+        for count in (1, 4, 5, 6):
+            with self.subTest(count=count):
+                measured = [
+                    helper.metric_record(helper.Metric("Power rails", "pm_emi_gpu", "W", [0] * count)),
+                    helper.metric_record(helper.Metric("Power calculations", "Total Power", "W", [4] * count)),
+                    helper.metric_record(helper.Metric("Performance metrics", "Custom launch [1]", "ms", [12] * count)),
+                    helper.metric_record(helper.Metric("Performance metrics", "Custom launch [2]", "ms", [18] + [None] * (count - 1))),
+                ]
+                missing = helper.metric_record(helper.Metric("Power rails", "missing_rail", "W", [None] * count))
+                report = {
+                    "metrics": [*measured, missing], "counts": {"requested": count}, "status": "partial",
+                    "workloadStatus": "pass", "tools": ["perf_utc", "power_light"], "issues": ["Partial coverage"],
+                }
+                presented = present_report(report)
+                self.assertEqual(presented["metrics"], measured)
+                self.assertEqual(presented["issues"], ["Partial coverage"])
+                self.assertEqual([m["name"] for m in presented["charts"]],
+                                 [m["name"] for m in measured] if count >= 5 else [])
+                if count >= 5:
+                    self.assertEqual(presented["charts"][0]["curve"][50], [50, 0])
+                    self.assertEqual(len(presented["charts"][-1]["observations"]), 1)
+
+    def test_saved_report_refresh_restores_all_metrics_and_repairs_manifest_kind(self):
+        run, result = self.executed_result()
+        report = self.report(result)
+        artifacts = [self.app.bridge(run["id"], "artifact", {"path": report[key], "kind": "report"})
+                     for key in ("excel", "powerpoint", "manifest")]
+        legacy = {"majorMetrics": [{"label": "Office-Outlook-Boot v2", "available": False}], "charts": []}
+        self.app.store.update(run["id"], analysis={
+            "request_id": "saved", "result_id": result["id"], "status": "pass",
+            "message": "Previously validated", "report": legacy, "artifacts": artifacts,
+        }, artifacts=[dict(a, kind="metrics") if a["path"] == report["manifest"] else a for a in artifacts])
+        with patch("server.AgencySession") as transport:
+            self.app.refresh_saved_analysis(run["id"])
+            transport.assert_not_called()
+        restored = self.app.store.get(run["id"])
+        self.assertEqual(restored["analysis"]["report"]["metrics"], report["metrics"])
+        self.assertTrue(all(a["kind"] == "report" for a in restored["artifacts"]))
+        self.assertEqual(restored["analysis"]["status"], "pass")
+        with patch("server.read_report") as read:
+            self.app.refresh_saved_analysis(run["id"])
+            read.assert_not_called()
+        self.app.store.update(run["id"], analysis=dict(restored["analysis"], report=legacy))
+        Path(report["excel"]).write_bytes(b"Tampered report")
+        self.app.refresh_saved_analysis(run["id"])
+        failed = self.app.store.get(run["id"])["analysis"]
+        self.assertEqual(failed["status"], "blocked")
+        self.assertIsNone(failed["report"])
+        self.assertIn("hash mismatch", failed["message"])
 
     def test_analysis_failure_or_question_does_not_trigger_execution(self):
         run, result = self.executed_result()
@@ -720,6 +905,150 @@ class AnalysisTests(Fixture):
                         {"result_dir": str(self.root)}, {"plan_id": True}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.executed_result(**changes)
+
+
+class ProgressTests(Fixture):
+    def observation(self, **overrides):
+        return {
+            "profile": "explicit_dut", "scenario": "sample_workload", "plan_id": 41,
+            "scenario_id": 51, "status": "running", "cycle": "1/2",
+            "source": "Canonical monitor and per-iteration hobl.log",
+            "iteration_statuses": [{"iteration": 1, "status": "pass"}, {"iteration": 2, "status": "running"}],
+        } | overrides
+
+    def test_iteration_history_merges_per_invocation_and_survives_reload(self):
+        run = self.run_record(execution_mode="run_now", iterations=3)
+        self.app.bridge(run["id"], "stage", {
+            "agent": "workload-execute", "stage": "results", "status": "blocked",
+            "message": "Report callback failed while execution continues.",
+        })
+        self.app.bridge(run["id"], "device", self.observation())
+        self.app.bridge(run["id"], "device", self.observation(iteration_statuses=[
+            {"iteration": 2, "status": "pass"}, {"iteration": 3, "status": "running"},
+        ]))
+        current = self.app.store.get(run["id"])
+        observed = current["execution_progress"][0]
+        self.assertEqual([(i["iteration"], i["status"]) for i in observed["iteration_statuses"]],
+                         [(1, "pass"), (2, "pass"), (3, "running")])
+        self.assertTrue(all(i["source"] for i in observed["iteration_statuses"]))
+        self.assertEqual(current["results"], [])
+        self.assertTrue(current["attention"])
+        self.app.bridge(run["id"], "device", self.observation(
+            plan_id=42, scenario_id=52, cycle="2/2",
+            iteration_statuses=[{"iteration": 1, "status": "running"}],
+        ))
+        restored = Store(self.app.data / "factory.sqlite3")
+        self.addCleanup(restored.close)
+        self.assertEqual(len(restored.get(run["id"])["execution_progress"]), 2)
+        self.assertEqual(self.app.sessions, {})
+        folder = self.repo / "completed"
+        folder.mkdir()
+        self.app.bridge(run["id"], "execution_result", {
+            "workload": "sample_workload", "profile": "explicit_dut", "plan_id": 41,
+            "scenario_id": 51, "iterations": 3, "completed_iterations": 3,
+            "status": "pass", "tools": ["perf_utc"], "result_dir": str(folder), "source": "Final canonical report",
+        })
+        self.assertEqual(self.app.store.get(run["id"])["execution_progress"][0]["status"], "pass")
+        with self.assertRaisesRegex(ValueError, "terminal execution result"):
+            self.app.bridge(run["id"], "device", self.observation())
+
+    def test_progress_does_not_confuse_cycles_with_core_iterations_or_overwrite_terminal_states(self):
+        run = self.run_record(execution_mode="run_now", iterations=1, runs_per_trigger=10)
+        observation = self.observation(iteration_statuses=[{"iteration": 1, "status": "running"}])
+        for changes in (
+            {"profile": "other"}, {"scenario": "other"}, {"plan_id": True}, {"scenario_id": None},
+            {"iteration_statuses": [{"iteration": 2, "status": "running"}]},
+            {"iteration_statuses": [{"iteration": True, "status": "running"}]},
+            {"iteration_statuses": [{"iteration": 1, "status": "invented"}]},
+            {"iteration_statuses": [{"iteration": 1, "status": {}}]},
+            {"iteration_statuses": [{"iteration": 1, "status": "pass"}, {"iteration": 1, "status": "running"}]},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.app.bridge(run["id"], "device", observation | changes)
+        self.assertEqual(self.app.store.get(run["id"])["execution_progress"], [])
+        self.app.bridge(run["id"], "device", observation | {
+            "status": "pass", "iteration_statuses": [{"iteration": 1, "status": "pass"}],
+        })
+        with self.assertRaisesRegex(ValueError, "terminal iteration"):
+            self.app.bridge(run["id"], "device", observation)
+        self.assertEqual(self.app.store.get(run["id"])["execution_progress"][0]["iteration_statuses"][0]["status"], "pass")
+        legacy = self.observation(status="pass", iterations="1/1 completed", cycle="1/10")
+        del legacy["iteration_statuses"]
+        del legacy["scenario_id"]
+        self.app.bridge(run["id"], "device", legacy)
+        self.assertEqual(self.app.store.get(run["id"])["device"]["cycle"], "1/10")
+
+
+class RecoveryTests(Fixture):
+    def completed_run(self):
+        run = self.run_record(execution_mode="run_now")
+        self.app.store.update(run["id"], status="disconnected")
+        self.app.bridge(run["id"], "stage", {
+            "agent": "workload-execute", "stage": "execution", "status": "finished",
+        })
+        self.app.bridge(run["id"], "stage", {
+            "agent": "workload-execute", "stage": "results", "status": "blocked",
+            "message": "Existing result folder requires approval.",
+        })
+        folder = self.root / "external-results"
+        folder.mkdir(exist_ok=True)
+        result = {
+            "workload": "sample_workload", "profile": "explicit_dut", "plan_id": 41,
+            "scenario_id": 51, "iterations": 1, "completed_iterations": 1,
+            "status": "pass", "tools": ["power_light"], "result_dir": str(folder),
+            "source": "Saved canonical report and verified iteration log",
+        }
+        return run, result
+
+    def test_explicit_folder_approval_then_reporting_only_publication(self):
+        run, result = self.completed_run()
+        with self.assertRaisesRegex(ValueError, "outside approved"):
+            self.app.publish_completed_result(run["id"], result, True)
+        with patch("server.AgencySession") as transport:
+            for _ in range(2):
+                self.app.approve_result_root(run["id"], result["result_dir"], True)
+                self.app.publish_completed_result(run["id"], result, True)
+            transport.assert_not_called()
+        current = self.app.store.get(run["id"])
+        self.assertEqual(current["inputs"]["artifact_roots"], [result["result_dir"]])
+        self.assertEqual(len(current["results"]), 1)
+        self.assertEqual(current["results"][0]["plan_id"], 41)
+        self.assertEqual(current["stage_status"]["results"], "finished")
+        self.assertEqual(current["attention"], {})
+        self.assertEqual(current["status"], "disconnected")
+        self.assertEqual(self.app.sessions, {})
+        restored = Store(self.app.data / "factory.sqlite3")
+        self.addCleanup(restored.close)
+        self.assertEqual(restored.get(run["id"])["results"], current["results"])
+        self.assertEqual(restored.get(run["id"])["inputs"], current["inputs"])
+
+    def test_approval_and_publication_reject_invalid_scope_and_unfinished_runs(self):
+        run, result = self.completed_run()
+        for directory in (str(Path(self.root.anchor)), str(Path.home()), str(self.root / "missing"),
+                          "relative-results", "", None):
+            with self.subTest(directory=directory), self.assertRaises(ValueError):
+                self.app.approve_result_root(run["id"], directory, True)
+        for confirmed in (False, None, "true", 1):
+            with self.subTest(confirmed=confirmed), self.assertRaises(ValueError):
+                self.app.approve_result_root(run["id"], result["result_dir"], confirmed)
+            with self.subTest(confirmed=confirmed), self.assertRaises(ValueError):
+                self.app.publish_completed_result(run["id"], result, confirmed)
+        self.app.approve_result_root(run["id"], result["result_dir"], True)
+        for changes in ({"workload": "other"}, {"profile": "other"}, {"iterations": 2},
+                        {"completed_iterations": 0}, {"plan_id": True}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.app.publish_completed_result(run["id"], result | changes, True)
+        self.assertEqual(self.app.store.get(run["id"])["results"], [])
+        self.app.publish_completed_result(run["id"], result, True)
+        with self.assertRaisesRegex(ValueError, "another plan"):
+            self.app.publish_completed_result(run["id"], result | {"plan_id": 42}, True)
+        for changes in ({"demo": True}, {"inputs": self.inputs | {"execution_mode": "prepare"}},
+                        {"stage_status": {"execution": "working"}}, {"status": "working"}):
+            saved = self.app.store.get(run["id"])
+            self.app.store.update(run["id"], **changes)
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.app.approve_result_root(run["id"], result["result_dir"], True)
+            self.app.store.update(run["id"], **saved)
 
 
 class HttpTests(Fixture):
@@ -787,9 +1116,30 @@ class HttpTests(Fixture):
         self.assertTrue(parsed["manual"])
         self.assertEqual(len(parsed["metrics"]), 2)
 
+    def test_metrics_endpoint_rejects_reports_instead_of_emitting_csv_row_errors(self):
+        self.auth()
+        content = json.dumps({"schemaVersion": 1, "kind": "analysis", "metrics": []}, indent=2)
+        for name in ("analysis.json", "misnamed.csv"):
+            status, response = self.request("/api/metrics", {"content": content, "name": name})
+            self.assertEqual(status, 400)
+            self.assertIn("CSV", response["error"])
+            self.assertNotIn("warnings", response)
+        run = self.run_record()
+        path = self.repo / "analysis.json"
+        path.write_text(content)
+        self.app.store.update(run["id"], artifacts=[{
+            "id": "legacy-json", "path": str(path), "kind": "metrics",
+        }])
+        status, response = self.request("/api/metrics", {"run_id": run["id"], "artifact_id": "legacy-json"})
+        self.assertEqual(status, 400)
+        self.assertIn("report, not a duration CSV", response["error"])
+
     def test_analysis_endpoint_accepts_only_registered_run_selection_and_binary_download(self):
         self.auth()
         with patch.object(self.app, "analyse", return_value={"status": "working"}) as analyse:
+            self.assertEqual(self.request("/api/analyse", {"run_id": "selected"})[0], 200)
+            analyse.assert_called_once_with("selected", None)
+            analyse.reset_mock()
             self.assertEqual(self.request("/api/analyse", {"run_id": "selected", "result_id": "result-1"})[0], 200)
             analyse.assert_called_once_with("selected", "result-1")
             self.assertEqual(self.request("/api/analyse", {
@@ -804,6 +1154,22 @@ class HttpTests(Fixture):
         status, downloaded = self.request(f"/api/artifact?run_id={run['id']}&id={artifact['id']}&download=1")
         self.assertEqual(status, 200)
         self.assertEqual(downloaded, content)
+
+    def test_recovery_endpoints_require_authentication_and_exact_reviewed_inputs(self):
+        data = {"run_id": "selected", "directory": str(self.root), "confirmed": True}
+        self.assertEqual(self.request("/api/result-root", data)[0], 401)
+        self.auth()
+        with patch.object(self.app, "approve_result_root", return_value={"path": str(self.root)}) as approve:
+            self.assertEqual(self.request("/api/result-root", data)[0], 200)
+            approve.assert_called_once_with("selected", str(self.root), True)
+            self.assertEqual(self.request("/api/result-root", data | {"extra": "not allowed"})[0], 400)
+            self.assertEqual(self.request("/api/result-root", data, {"Origin": "http://example.test"})[0], 403)
+            self.assertEqual(approve.call_count, 1)
+        with patch.object(self.app, "publish_completed_result", return_value={"id": "result"}) as publish:
+            self.assertEqual(self.request("/api/recover-result", {
+                "run_id": "selected", "result": {"plan_id": 41}, "confirmed": True,
+            })[0], 200)
+            publish.assert_called_once_with("selected", {"plan_id": 41}, True)
 
     def test_static_assets_and_no_real_work_in_demo(self):
         for route in ("/", "/app.js", "/style.css"):

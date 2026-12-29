@@ -230,6 +230,19 @@ For uncertain POST/timeouts, inspect existing plans; never automatically resubmi
 Do not rerun failed/successful profiles without a new request. Stopping local
 monitoring does not cancel remote work or recurrence; respect user stops.
 
+When connected to the Factory UI, publish `device` updates during canonical
+monitoring for each observed cycle/core-iteration transition, not just at the end.
+Include the exact workload/profile, PlanID, ScenarioID, cycle label and evidence
+source. When individual core iterations are observed, send `scenario_id` and
+`iteration_statuses` containing one-based `iteration` numbers and `status`
+(`queued`, `running`, `pass`, `fail`, `terminated`, `skipped`). Preserve the
+distinction between ten cycles of one iteration and one invocation of ten core
+iterations. Never guess which iteration is running from a completed count.
+Waiting for remaining iterations is normal execution progress, not `blocked`.
+Keep execution `working` while observed running; report real callback, artifact
+approval or report-collection failures as results-stage issues, independently.
+Publish `execution_result` only after that specific invocation actually finishes.
+
 ### E. Analyze repeated workload results
 
 After an eligible invocation finishes, invoke the named `dataanalysis` custom

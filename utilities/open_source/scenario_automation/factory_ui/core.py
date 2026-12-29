@@ -93,6 +93,15 @@ def apply_attention(issues, kind, data, agent, stage, at, run_id):
     }
 
 
+def validate_artifact_root(root):
+    if not isinstance(root, str) or not root.strip():
+        raise ValueError("Artifact roots must contain directory paths")
+    path = Path(root).resolve()
+    if not path.is_dir() or path == Path(path.anchor) or path == Path.home().resolve():
+        raise ValueError("Artifact roots must be specific existing directories, not drive/home roots")
+    return path
+
+
 def validate_inputs(data, repo, check_profile=True):
     if not isinstance(data, dict):
         raise ValueError("Inputs must be an object")
@@ -186,11 +195,7 @@ def validate_inputs(data, repo, check_profile=True):
     if not isinstance(result.setdefault("artifact_roots", []), list):
         raise ValueError("Artifact roots must be a list of existing directories")
     for root in result["artifact_roots"]:
-        if not isinstance(root, str) or not root.strip():
-            raise ValueError("Artifact roots must contain directory paths")
-        path = Path(root).resolve()
-        if not path.is_dir() or path == Path(path.anchor) or path == Path.home():
-            raise ValueError("Artifact roots must be specific existing directories, not drive/home roots")
+        validate_artifact_root(root)
     return result
 
 
@@ -215,6 +220,13 @@ def parse_spec(content):
 
 
 def parse_metrics(content):
+    if content.lstrip().startswith(("{", "[")):
+        try:
+            document = json.loads(content)
+        except json.JSONDecodeError:
+            document = None
+        if isinstance(document, dict) and document.get("kind") in {"analysis", "comparison", "dependencies"}:
+            raise ValueError("Analysis JSON is a report, not a duration CSV. Use the validated Results Analysis report.")
     metrics, warnings, counts = [], [], {}
     reader = csv.reader(io.StringIO(content.lstrip("\ufeff"), newline=""), strict=True)
     while True:
@@ -267,7 +279,7 @@ class Store:
             "agents": {}, "artifacts": [], "device": {}, "usage": None,
             "session_id": None, "approved_spec": None,
             "attention": {},
-            "stage_status": {}, "results": [], "analysis": None,
+            "stage_status": {}, "results": [], "execution_progress": [], "analysis": None,
         }
         with self.lock:
             self.db.execute("INSERT INTO runs VALUES (?,?)", (run["id"], json.dumps(run)))
@@ -293,6 +305,7 @@ class Store:
                 if data.get("stage") in STAGES:
                     run["stage_status"][data["stage"]] = data.get("status")
         run.setdefault("results", [])
+        run.setdefault("execution_progress", [])
         run.setdefault("analysis", None)
         if "attention" not in run:
             run["attention"] = {}
@@ -319,7 +332,7 @@ class Store:
     def runs(self):
         with self.lock:
             return [self.decode_run(r[0]) for r in self.db.execute(
-                "SELECT doc FROM runs ORDER BY rowid DESC LIMIT 200"
+                "SELECT doc FROM runs ORDER BY rowid DESC"
             )]
 
     def event(self, run_id, kind, data, agent=None):

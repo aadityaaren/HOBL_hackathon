@@ -103,6 +103,7 @@
         <nav class="run-pipeline panel" aria-label="Factory progress"><ol id="pipeline"></ol></nav>
         <div id="run-feedback" class="run-feedback" role="status" hidden></div>
         <section id="issue-section" aria-label="Needs attention" hidden><h2>Needs attention</h2><div id="issues" aria-live="polite" aria-relevant="additions text"></div></section>
+        <details id="run-history" class="result-details" hidden><summary>Earlier session and reporting messages</summary><div id="run-history-messages"></div></details>
         <section id="agent-section" class="active-agents" aria-label="Active agents" hidden><h2>Active agents</h2><div id="agent-list" class="agents-grid"></div></section>
         <div class="run-content">
           <section id="question-section" class="run-attention" hidden><h2>Needs your input</h2><div id="questions"></div></section>
@@ -110,17 +111,15 @@
             <summary><span class="spec-heading">Specification <span id="spec-revision" class="muted"></span></span><span id="spec-state"></span></summary>
             <div id="spec-body"></div>
           </details>
-          <section id="executed-result" class="panel" aria-label="Executed results" hidden></section>
+          <div class="actions"><button id="open-results" class="primary" hidden>View results analysis</button></div>
           <div id="run-calm" class="run-calm"></div>
         </div>
       </section>
 
       <section id="view-results" class="view" hidden>
-        <div class="page-heading"><div><div class="eyebrow">RESULTS ANALYSIS</div><h1>Performance, with its source.</h1><p>Inspect a run's original metric durations. Repeated metrics remain distinct.</p></div><button id="pop-results" class="quiet">Open separate window</button></div>
-        <div class="panel"><div class="grid two"><label>Factory run<select id="result-run"><option value="">Select a run</option></select></label><label>Or load a CSV manually<input id="metrics-upload" type="file" accept=".csv"></label></div><div id="metric-files"></div><p id="metric-source" class="muted">No metrics selected.</p></div>
+        <div class="page-heading"><div><div class="eyebrow">RESULTS ANALYSIS</div><h1>Performance, with its source.</h1><p>Select a factory run to analyse all its completed triggers together.</p></div><button id="pop-results" class="quiet">Open separate window</button></div>
+        <div class="panel"><label>Factory run<select id="result-run"><option value="">Select a run</option></select></label></div>
         <section id="result-analysis" class="panel" aria-label="Workload analysis" hidden></section>
-        <div id="metrics-summary" class="stats"></div>
-        <div class="panel"><div class="panel-title"><h2>Metric durations <span class="muted">(ms)</span></h2><input id="metric-search" type="search" placeholder="Filter metrics"></div><div id="metric-chart" class="chart"></div><div id="metrics-table"></div><div id="metric-warnings"></div></div>
       </section>
 
       <section id="view-settings" class="view" hidden>

@@ -136,6 +136,43 @@ class DataanalysisTests(unittest.TestCase):
         self.assertEqual(self.run_analysis(), result)
         self.assertEqual(len(list(self.root.glob("*.xlsx"))), 1)
 
+    def test_multiple_triggers_pool_individual_iterations_and_preserve_provenance(self):
+        invocations = []
+        for number in range(6):
+            log = self.root / f"sample_{number:03d}" / "hobl.log"
+            log.write_text(log.read_text().replace("dashboard_plan_id = 41", f"dashboard_plan_id = {41 + number}")
+                           .replace("iterations = 6", "iterations = 1"), encoding="utf-8")
+            invocations.append({
+                "result_dir": str(self.root), "workload": "sample", "profile": "DUT",
+                "plan_id": 41 + number, "scenario_id": 51, "iterations": 1,
+            })
+        result = self.run_analysis(invocations=invocations)
+        validate_result(result)
+        self.assertEqual(result["context"]["invocations"], invocations)
+        self.assertEqual(result["counts"]["completed"], 6)
+        workbook, rows = self.workbook_rows(result["excel"])
+        self.assertEqual(rows["pm_emi_soc (W)"][1:10], (1, 2, 3, 4, 5, 6, 3.5, 4.5, 5.5))
+        self.assertEqual(workbook["Sources"].max_row, 7)
+        self.assertEqual(len(Presentation(result["powerpoint"]).slides), result["metricCount"] + 1)
+        self.assertEqual(self.run_analysis(invocations=invocations), result)
+        short = self.run_analysis(iterations=4, invocations=invocations[:4])
+        self.assertEqual(short["counts"]["requested"], 4)
+        self.assertTrue(all(metric["P50"] is None for metric in short["metrics"]))
+        self.assertFalse(any(shape.has_chart for slide in Presentation(short["powerpoint"]).slides
+                             for shape in slide.shapes))
+        cli = subprocess.run([
+            sys.executable, "-B", str(Path(__file__).resolve().parents[1] / "tools" / "analyze_workload.py"),
+            "--invocations-json", json.dumps(invocations), "--power-calculation-script", str(self.script),
+        ], text=True, capture_output=True, check=True)
+        self.assertEqual(json.loads(cli.stdout)["context"]["invocations"], invocations)
+
+        with self.assertRaisesRegex(ValueError, "identities"):
+            self.run_analysis(invocations=[invocations[0]] * 6)
+        log = self.root / "sample_005" / "hobl.log"
+        log.write_text(log.read_text().replace("typing_delay = 200", "typing_delay = 300"), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Measurement settings differ"):
+            self.run_analysis(invocations=invocations)
+
     def test_invalid_iteration_counts_are_rejected(self):
         for count in (0, -1, True):
             with self.subTest(count=count), self.assertRaisesRegex(ValueError, "positive integer"):

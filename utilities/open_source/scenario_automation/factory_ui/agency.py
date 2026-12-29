@@ -234,7 +234,7 @@ class AgencySession:
                     entry["event"].set()
         except (OSError, ValueError) as error:
             if not self.closed:
-                self.app.store.event(self.run_id, "analysis.error" if self.analysis_request else "runtime.error",
+                self.app.store.event(self.run_id, "analysis.error" if self.analysis_request or self.agent_name == "dataanalysis" else "runtime.error",
                                      {"message": str(error)})
         finally:
             for entry in list(self.pending.values()):
@@ -246,7 +246,7 @@ class AgencySession:
                 self.journal_stop.set()
                 if self.analysis_request:
                     self.app.analysis_failed(self.run_id, self.analysis_request, "Agency connection closed during analysis.")
-                else:
+                elif self.agent_name != "dataanalysis":
                     self.app.store.update(self.run_id, status="disconnected")
 
     def read_stderr(self):
@@ -379,5 +379,5 @@ class AgencySession:
                 self.process.wait(timeout=5)
         if self.analysis_request:
             self.app.analysis_failed(self.run_id, self.analysis_request, "Analysis session stopped; remote work was not cancelled.")
-        else:
+        elif self.agent_name != "dataanalysis":
             self.app.store.update(self.run_id, status="interrupted")

@@ -137,67 +137,237 @@ CHECK = r'''
   {
   const analysisRun = {
     id:"analysis-visual-fixture", demo:false, stage:"results", status:"idle",
-    inputs:{execution_mode:"run_now"}, attention:{},
+    inputs:{execution_mode:"run_now",iterations:6,runs_per_trigger:1}, attention:{},
     stage_status:{execution:"finished",results:"finished"},
     results:[{id:"result-one",plan_id:41,scenario_id:51,iterations:6,completed_iterations:6,
       tools:["power_light","perf_utc"],status:"pass",result_dir:"fixture result folder",source:"Synthetic test only"}],
     analysis:null,
   };
   const analysisBox = document.getElementById("result-analysis");
+  {
+    const saved={run:state.run,requests:state.requests,timingEvents:state.timingEvents,
+      historyComplete:state.historyComplete,view:state.view};
+    const earlier={agent:"workload-execute",stage:"results",status:"blocked",message:"Earlier artifact-root issue"};
+    const finished={...analysisRun,status:"interrupted",agents:{},created:stamp(0),
+      attention:{reporting:earlier},stage_status:{execution:"finished",results:"blocked"},
+      analysis:{result_id:"result-one",status:"pass",report:{counts:{completed:6,requested:6,passed:6}}}};
+    state.run=finished; state.requests=[]; state.timingEvents=[]; state.historyComplete=true;
+    state.pipelineKey=""; state.attentionKey="";
+    notice("Old failed analysis request");
+    setView("workspace");
+    renderWorkspace();
+    check(runStatus(finished)==="pass" && document.querySelector("#run-status").textContent==="pass",
+      "A stopped session still overrides verified passed workload results");
+    check(document.querySelector("#run-feedback").hidden && document.querySelector("#issue-section").hidden
+      && document.querySelector('[data-stage="results"] .step-state').textContent.includes("finished"),
+      "A verified analysis still shows historical reporting/session failures as current");
+    check(!document.querySelector("#run-history").hidden && !document.querySelector("#run-history").open
+      && document.querySelector("#run-history").textContent.includes(earlier.message),
+      "Earlier reporting diagnostics were lost instead of retained in collapsed history");
+    check(document.querySelector("#notice").hidden,"Navigating to a run retained an old request error");
+    notice("A current request error");
+    document.querySelector("#notice button").click();
+    check(document.querySelector("#notice").hidden,"A request notice cannot be dismissed");
+    const incomplete={...finished,results:[]};
+    check(runStatus(incomplete)==="interrupted" && currentRunIssues(incomplete).length===1,
+      "An incomplete workload had its stopped session or blocker hidden");
+    const mismatched={...finished,analysis:{...finished.analysis,result_id:"another-result"}};
+    check(currentRunIssues(mismatched).length===1,"Another trigger selection incorrectly resolved a reporting blocker");
+    const failedResult={...finished,attention:{},results:[{...finished.results[0],status:"fail"}]};
+    check(runStatus(failedResult)==="fail","Completed but failed iterations were relabelled as passed");
+    state.run={...finished,attention:{execution:{...earlier,stage:"execution",status:"failed",message:"Execution failed"}}};
+    renderWorkspace();
+    check(!document.querySelector("#issue-section").hidden && runStatus(state.run)==="failed",
+      "A genuine execution failure was hidden by a successful analysis");
+    Object.assign(state,saved); state.pipelineKey=""; state.attentionKey="";
+    setView(saved.view);
+  }
   renderResultAnalysis(analysisBox, analysisRun);
   check(!analysisBox.querySelector("button").disabled, "Completed six-iteration result cannot be analysed");
   renderResultAnalysis(analysisBox, {...analysisRun,stage_status:{execution:"working",results:"finished"}});
-  check(analysisBox.querySelector("button").disabled, "Analysis allowed before execution completed");
-  renderResultAnalysis(analysisBox, {...analysisRun,results:[{...analysisRun.results[0],iterations:5,completed_iterations:5}]});
+  check(!analysisBox.querySelector("button").disabled, "Completed results were blocked by stale execution reporting");
+  renderResultAnalysis(analysisBox, {...analysisRun,stage_status:{execution:"finished",results:"blocked"},
+    attention:{"workload-execute:results":{agent:"workload-execute",stage:"results",status:"blocked",message:"Reporting blocked"}}});
+  check(!analysisBox.querySelector("button").disabled && analysisBox.textContent.includes("Reporting blocked")
+    && ![...analysisBox.querySelectorAll('[role="status"]')].find(item=>item.textContent.includes("Reporting blocked")).closest("details"),
+    "Completed results were blocked or the reporting issue disappeared");
+  renderResultAnalysis(analysisBox, {...analysisRun,results:[{...analysisRun.results[0],completed_iterations:5}]});
+  check(analysisBox.querySelector("button").disabled, "Analysis allowed before all iterations completed");
+  renderResultAnalysis(analysisBox, {...analysisRun,inputs:{...analysisRun.inputs,iterations:5},results:[{...analysisRun.results[0],iterations:5,completed_iterations:5}]});
   check(!analysisBox.querySelector("button").disabled, "Five completed iterations cannot be analysed");
-  renderResultAnalysis(analysisBox, {...analysisRun,results:[{...analysisRun.results[0],iterations:4,completed_iterations:4}]});
+  renderResultAnalysis(analysisBox, {...analysisRun,inputs:{...analysisRun.inputs,iterations:4},results:[{...analysisRun.results[0],iterations:4,completed_iterations:4}]});
   check(!analysisBox.querySelector("button").disabled, "Short completed runs cannot show iteration values");
-  renderResultAnalysis(analysisBox, {...analysisRun,results:[...analysisRun.results,{...analysisRun.results[0],id:"other-cycle",plan_id:42}]});
-  check(analysisBox.querySelector("button").disabled, "Multiple invocations were selected automatically");
+  renderResultAnalysis(analysisBox, {...analysisRun,inputs:{...analysisRun.inputs,runs_per_trigger:2},
+    results:[...analysisRun.results,{...analysisRun.results[0],id:"other-cycle",plan_id:42}]});
+  check(!analysisBox.querySelector("button").disabled && !analysisBox.querySelector("select"),
+    "Completed triggers were not automatically grouped without an invocation selector");
+  check(![...analysisBox.childNodes].some(child => child.nodeType===Node.TEXT_NODE && child.textContent==="null"),
+    "Completed results rendered a null eligibility message");
+  {
+    const summary=analysisBox.querySelector('[aria-label="Execution summary"]');
+    const plans=analysisBox.querySelector('[aria-label="Plans and iterations"]');
+    check(summary.textContent.includes("Completed") && summary.textContent.includes("12/12"),
+      "Grouped completion counts are not presented in the summary");
+    check(!plans.open && plans.querySelectorAll("tbody tr").length===2
+      && plans.querySelector("tbody tr").cells[1].textContent==="41",
+      "Plan IDs and trigger mappings are not in a collapsed structured table");
+  }
+  renderResultAnalysis(analysisBox, {...analysisRun,inputs:{...analysisRun.inputs,runs_per_trigger:2},
+    results:[...analysisRun.results,{...analysisRun.results[0],id:"other-cycle",plan_id:42}],
+    analysis:{result_id:"result-one",status:"pass",message:"Old single-trigger result",report:{charts:[]}}});
+  check(analysisBox.textContent.includes("different trigger selection") && !analysisBox.textContent.includes("Old single-trigger result"),
+    "An old single-trigger report was shown as the combined result");
   const values = [1,2,3,4,5,6], curve = Array.from({length:101},(_,p)=>[p,1+p/20]);
   const metric = {name:"Office-Word-Boot v2",group:"Performance metrics",unit:"ms",
     P50:3.5,P70:4.5,P90:5.5,CoV:.2,validSamples:6,requestedSamples:6,values,curve,
     observations:values.map((value,i)=>({value,percentile:i*20,outlier:i===5}))};
-  renderResultAnalysis(analysisBox,{...analysisRun,analysis:{result_id:"result-one",status:"pass",
+  renderResultAnalysis(analysisBox,{...analysisRun,status:"disconnected",
+    device:{cycle:"1/1",plan_id:41,status:"pass",iterations:"6/6 completed",source:"Completed evidence",at:stamp(40)},
+    attention:{reporting:{agent:"workload-execute",stage:"results",status:"blocked",message:"Earlier artifact reporting issue"}},
+    analysis:{result_id:"result-one",status:"pass",
     message:"Verified fixture only",report:{status:"pass",workloadStatus:"pass",counts:{completed:6,requested:6,passed:6},
     tools:["perf_utc"],issues:[],majorMetrics:[{...metric,label:"Office-Word-Boot v2",available:true},
       {label:"Office-Outlook-Boot v2",available:false}],charts:[metric]},artifacts:[]}});
   check(analysisBox.querySelectorAll("svg").length===1,"Percentile chart is missing");
   check(analysisBox.querySelectorAll(".plot-marker").length===3,"P50/P70/P90 markers are missing");
   check(analysisBox.querySelectorAll(".plot-outlier").length===1,"Outlier observation not displayed");
-  check(analysisBox.textContent.includes("Unavailable"),"Uncollected important metrics were hidden or zero-filled");
+  {
+    const earlier=[...analysisBox.querySelectorAll('[role="status"]')].find(item=>item.textContent.includes("Earlier artifact reporting issue"));
+    check(earlier?.closest("details") && !earlier.closest("details").open
+      && analysisBox.querySelector(".analysis-state").textContent==="Analysis ready",
+      "A validated report still presents its earlier reporting blocker as a current failure");
+    const evidence=analysisBox.querySelector('[aria-label="Execution progress"]');
+    check(evidence?.closest("details") && !evidence.closest("details").open,
+      "Completed execution evidence still clutters the primary results summary");
+  }
+  {
+    analysisBox.querySelector(".plot-expand").click();
+    const dialog=document.querySelector("#percentile-dialog");
+    check(dialog.open && dialog.getAttribute("aria-label").includes(metric.name)
+      && dialog.querySelectorAll(".plot-marker").length===3
+      && dialog.querySelector(".plot-curve").getAttribute("points")===analysisBox.querySelector(".plot-curve").getAttribute("points"),
+      "Enlarged plot lost its metric identity, percentile markers or measured curve");
+    dialog.querySelector("button").click();
+    await until(()=>!document.querySelector("#percentile-dialog"),"Closing the enlarged plot left a dialog behind");
+  }
+  check(!analysisBox.textContent.includes("Office-Outlook-Boot v2"),"Absent fixed-list metric still appears");
   check(analysisBox.textContent.includes("20%"),"CoV is not displayed as percentage");
   for (const count of [1,4]) {
     const shortMetric = {...metric,values:values.slice(0,count),requestedSamples:count,validSamples:count};
-    renderResultAnalysis(analysisBox,{...analysisRun,results:[{...analysisRun.results[0],iterations:count,completed_iterations:count}],
+    renderResultAnalysis(analysisBox,{...analysisRun,inputs:{...analysisRun.inputs,iterations:count},results:[{...analysisRun.results[0],iterations:count,completed_iterations:count}],
       analysis:{result_id:"result-one",status:"pass",message:"Values only",artifacts:[],
       report:{status:"pass",workloadStatus:"pass",counts:{completed:count,requested:count,passed:count},
-      tools:["perf_utc"],issues:[],majorMetrics:[{...shortMetric,label:"Office-Word-Boot v2",available:true}],
+      tools:["perf_utc"],issues:[],metrics:[shortMetric],
       charts:[shortMetric]}}});
     check(analysisBox.querySelectorAll("svg").length===0,"Short run still shows percentile plots");
     const headers=[...analysisBox.querySelectorAll("th")].map(h=>h.textContent);
     check(headers.includes("it"+count) && !headers.includes("P50") && !headers.includes("CoV"),"Short run is missing iteration columns or showing statistics");
-    const cells=[...analysisBox.querySelectorAll("tbody tr:first-child td")].map(cell=>cell.textContent);
-    check(JSON.stringify(cells.slice(3))===JSON.stringify(values.slice(0,count).map(String)),"Short-run metric values do not match every iteration");
-    check(analysisBox.textContent.includes("Office-Word-Boot v2"),"Specified short-run metric disappeared");
+    const cells=[...analysisBox.querySelectorAll("[data-metric-group] tbody tr:first-child td")].map(cell=>cell.textContent);
+    check(JSON.stringify(cells.slice(1))===JSON.stringify(values.slice(0,count).map(String)),"Short-run metric values do not match every iteration");
+    check(analysisBox.textContent.includes("Office-Word-Boot v2"),"Collected short-run metric disappeared");
   }
-  renderResultAnalysis(analysisBox,{...analysisRun,results:[{...analysisRun.results[0],iterations:5,completed_iterations:5}],
+  renderResultAnalysis(analysisBox,{...analysisRun,inputs:{...analysisRun.inputs,iterations:5},results:[{...analysisRun.results[0],iterations:5,completed_iterations:5}],
     analysis:{result_id:"result-one",status:"pass",message:"Five-run plot",artifacts:[],
     report:{status:"pass",workloadStatus:"pass",counts:{completed:5,requested:5,passed:5},
-    tools:["perf_utc"],issues:[],majorMetrics:[{...metric,label:"Office-Word-Boot v2",available:true}],charts:[metric]}}});
+    tools:["perf_utc"],issues:[],metrics:[metric],charts:[metric]}}});
   check(analysisBox.querySelectorAll("svg").length===1,"Exactly five iterations must show percentile plots");
+  {
+    const measured=[
+      {...metric,group:"Power rails",name:"pm_emi_gpu",unit:"W",values:[0,0,0,0,0,0]},
+      {...metric,group:"Power calculations",name:"Total Power",unit:"W"},
+      {...metric,name:"Custom launch [1]"},
+      {...metric,name:"Custom launch [2]",values:[null,2,3,4,5,6],validSamples:5},
+    ];
+    const missing={...metric,group:"Power rails",name:"missing_rail",values:[null,null,null,null,null,null]};
+    renderResultAnalysis(analysisBox,{...analysisRun,analysis:{result_id:"result-one",status:"partial",
+      message:"Collected metrics",artifacts:[],report:{status:"partial",workloadStatus:"pass",
+      counts:{completed:6,requested:6,passed:6},tools:["power_light","perf_utc"],issues:[],
+      metrics:[...measured,missing],charts:[...measured,missing]}}});
+    const sections=[...analysisBox.querySelectorAll("[data-metric-group]")];
+    check(JSON.stringify(sections.map(s=>s.dataset.metricGroup))===JSON.stringify(["Power rails","Power calculations","Performance metrics"]),
+      "Collected metric groups do not match analyser order");
+    check(analysisBox.querySelectorAll("[data-metric-group] tbody tr").length===4,"Collected rails, power or custom performance rows were omitted");
+    check(analysisBox.querySelectorAll("svg").length===4,"Available metric percentile plots are missing");
+    const plotSection=analysisBox.querySelector('section[aria-label="Percentile plots"]');
+    check(plotSection===analysisBox.lastElementChild && [...analysisBox.querySelectorAll("table")].every(t=>
+      t.compareDocumentPosition(plotSection)&Node.DOCUMENT_POSITION_FOLLOWING),
+      "Percentile plots are not at the end after all metric tables");
+    check(JSON.stringify([...plotSection.querySelectorAll("[data-plot-group]")].map(s=>s.dataset.plotGroup))===
+      JSON.stringify(["Power rails","Power calculations","Performance metrics"]),"Final percentile plots lost metric grouping");
+    check(!analysisBox.textContent.includes("missing_rail") && !analysisBox.textContent.includes("All other measured metrics"),
+      "Absent metric or secondary fixed-list bucket remains");
+    check([...sections[0].querySelectorAll("td")].slice(1,7).every(cell=>cell.textContent==="0"),"Zero-valued rail was hidden");
+    const partial=sections[2].querySelectorAll("tbody tr")[1];
+    check(partial.cells[1].textContent==="" && partial.cells[2].textContent==="2","Missing iteration was zero-filled or shifted");
+    const headers=[...sections[0].querySelectorAll("th")].map(h=>h.textContent);
+    check(headers.includes("it6") && headers.includes("P50") && headers.includes("CoV"),"Iteration values and statistics are not shown together");
+    renderResultAnalysis(analysisBox,{...analysisRun,analysis:{result_id:"result-one",status:"partial",
+      message:"No measured values",artifacts:[],report:{status:"partial",workloadStatus:"pass",
+      counts:{completed:6,requested:6,passed:6},tools:["power_light"],issues:[],metrics:[missing],charts:[missing]}}});
+    check(!analysisBox.querySelector("[data-metric-group] table, svg") && analysisBox.textContent.includes("No collected metric values"),
+      "An empty report invented metric rows or plots");
+  }
+  check(!document.querySelector("#view-workspace #executed-result, #view-workspace #result-analysis, #view-workspace .percentile-grid"),
+    "Results or analysis reports still appear in the Run tab");
+  {
+    const observed={id:"progress-result",plan_id:61,scenario_id:71,cycle:"1/2",status:"running",
+      total_iterations:3,at:stamp(30),source:"Canonical monitor fixture",
+      iteration_statuses:[{iteration:1,status:"pass",at:stamp(20),source:"Iteration log"},
+        {iteration:2,status:"running",at:stamp(30),source:"Iteration log"}]};
+    const reportIssue={agent:"workload-execute",stage:"results",status:"blocked",message:"Report callback failed; execution is still running."};
+    const runningRun={...analysisRun,id:"running-progress",status:"working",results:[],analysis:null,
+      stage_status:{execution:"working",results:"blocked"},execution_progress:[observed],
+      attention:{"workload-execute:results":reportIssue}};
+    renderResultAnalysis(analysisBox,runningRun);
+    check(runStatus(runningRun)==="running","Reporting-only blocker hid running execution");
+    let progress=analysisBox.querySelector('[aria-label="Execution progress"]');
+    let rows=progress.querySelectorAll("tbody tr");
+    check(progress.textContent.includes("Running") && rows[0].textContent.includes("pass")
+      && rows[1].textContent.includes("running") && rows[2].textContent.includes("Not reported"),
+      "Actual running and unreported core iterations were not distinguished");
+    check(analysisBox.textContent.includes("Results reporting blocked: Report callback failed"),
+      "Showing running execution hid a genuine results blocker");
+    check(analysisBox.querySelector("button").disabled,"Analysis was enabled during execution");
+    const advanced={...runningRun,execution_progress:[{...observed,at:stamp(40),
+      iteration_statuses:[observed.iteration_statuses[0],{iteration:2,status:"pass",at:stamp(35)},
+        {iteration:3,status:"running",at:stamp(40)}]}]};
+    renderResultAnalysis(analysisBox,advanced);
+    progress=analysisBox.querySelector('[aria-label="Execution progress"]');
+    rows=progress.querySelectorAll("tbody tr");
+    check(rows[1].textContent.includes("pass") && rows[2].textContent.includes("running"),
+      "Polling did not update iteration progress when run status stayed the same");
+    const executionBlocked={...runningRun,attention:{execution:{agent:"workload-execute",stage:"execution",status:"blocked",message:"DUT unavailable."}}};
+    check(runStatus(executionBlocked)==="blocked","Genuine execution blocker was masked as running");
+    check(runStatus({...runningRun,attention:{failed:{...reportIssue,status:"failed"}}})==="failed",
+      "A results failure was masked as normal progress");
+    renderResultAnalysis(analysisBox,{...runningRun,status:"disconnected"});
+    progress=analysisBox.querySelector('[aria-label="Execution progress"]');
+    check(progress.textContent.includes("Last reported running") && progress.textContent.includes("not live device telemetry"),
+      "Disconnected host still claims live iteration telemetry");
+    renderResultAnalysis(analysisBox,{...runningRun,results:[{...analysisRun.results[0],id:observed.id}],
+      stage_status:{execution:"finished",results:"finished"},status:"idle",attention:{}});
+    progress=analysisBox.querySelector('[aria-label="Execution progress"]');
+    check(progress.textContent.includes("Not reported at completion") && !progress.textContent.includes("Last reported running"),
+      "Terminal invocation still shows an old iteration as currently running");
+    renderResultAnalysis(analysisBox,{...runningRun,execution_progress:[],device:{
+      plan_id:61,cycle:"1/10",iterations:"1/1 completed",status:"pass",source:"Canonical cycle report",at:stamp(40)}});
+    progress=analysisBox.querySelector('[aria-label="Execution progress"]');
+    check(progress.textContent.includes("Cycle: 1/10") && progress.textContent.includes("Core iterations (reported): 1/1 completed")
+      && progress.textContent.includes("Current running iteration not reported"),
+      "Legacy cycles were converted into guessed core iteration progress");
+  }
   const originalApi = api;
   let analysisClicks = 0, releaseAnalysis;
   api = async (path, body) => {
     if (path === "/api/analyse") {
-      check(body.run_id===analysisRun.id && body.result_id==="result-one","Analysis click targeted another run");
+      check(body.run_id===analysisRun.id && Object.keys(body).length===1,"Analysis click targeted another run");
       analysisClicks++;
       return await new Promise(resolve=>{releaseAnalysis=resolve;});
     }
     return originalApi(path,body);
   };
-  const firstClick = analyseResult(analysisRun.id,"result-one");
-  await analyseResult(analysisRun.id,"result-one");
+  const firstClick = analyseResult(analysisRun.id);
+  await analyseResult(analysisRun.id);
   releaseAnalysis({status:"working",result_id:"result-one",message:"Fixture only"});
   await firstClick;
   api = originalApi;
@@ -207,6 +377,8 @@ CHECK = r'''
   }
   check(!location.hash.includes("key="), "Launch key was not removed");
   check(!document.querySelector("#attachments, #input-review"), "Removed new-run controls remain");
+  check(!document.querySelector("#metrics-upload, #result-root-form, #recover-result-form"),
+    "Manual CSV or result-folder input remains");
   check(!document.querySelector("[data-tab], #activity, #inspector, #reply-form, #tab-device, #tab-tools, #tab-logs, #tab-artifacts"), "Technical workspace remains");
   const theme = document.documentElement.dataset.theme;
   document.getElementById("theme").click();
@@ -367,13 +539,17 @@ CHECK = r'''
   renderWorkspace();
   check(!document.getElementById("run-feedback").hidden,"Disconnected session was hidden with the logs");
   state.run = savedRun; renderWorkspace();
-  setView("results");
-  await until(()=>document.querySelectorAll("#metrics-table tbody tr").length===3,"Results missing");
-  check(state.metrics.metrics[1].occurrence===2,"Repeated metrics collapsed");
-  state.metrics = await api("/api/metrics",{content:'<img src=x onerror=alert(1)>,12\nbad,NaN\n',name:"manual.csv"});
-  renderMetrics();
-  check(!document.querySelector("#metrics-table img"),"Metric text became HTML");
-  check(document.getElementById("metric-warnings").textContent.includes("Row 2"),"Warnings missing");
+  state.run = {...savedRun,stage:"results",results:[{id:"navigation-fixture"}]};
+  renderWorkspace();
+  check(!document.getElementById("open-results").hidden,"Run is missing its results navigation action");
+  document.getElementById("result-run").value = state.runs.find(r=>r.id!==savedRun.id).id;
+  document.querySelector('[data-stage="results"] button').click();
+  await until(()=>state.view==="results" && state.resultRun?.id===savedRun.id,"Results stage did not open the current run in Results Analysis");
+  setView("workspace");
+  document.getElementById("result-run").value = state.runs.find(r=>r.id!==savedRun.id).id;
+  document.getElementById("open-results").click();
+  await until(()=>state.view==="results" && state.resultRun?.id===savedRun.id,"View results action opened another run");
+  state.run = savedRun;
   const parsed = parseCSV('a,b\r\n1,"x,\r\n ""q"""\r\n');
   check(parsed[1][1]==='x,\r\n "q"',"Browser CSV parser changed literal content");
   check(document.getElementById("stop").hidden,"Fixture exposed real stop action");
@@ -596,20 +772,31 @@ def main():
                             image = devtools.call("Page.captureScreenshot", {"format": "png", "captureBeyondViewport": False})
                             (args.screenshots / f"{label}-{theme}.png").write_bytes(base64.b64decode(image["data"]))
                 print("Desktop/mobile, light/dark: passed. Pipeline visible; no page overflow.")
-                devtools.evaluate("""(()=>{
-                  state.run={id:"plot-layout",stage:"results",status:"idle",demo:false,
-                    inputs:{execution_mode:"run_now"},stage_status:{execution:"finished",results:"finished"},
-                    results:[],attention:{}};
-                  setView("workspace");
-                  const plot=percentilePlot({name:"Fixture",unit:"ms",curve:[[0,1],[100,6]],
-                    observations:[],P50:3.5,P70:4.5,P90:5.5});
-                  const box=document.getElementById("executed-result");
+                devtools.evaluate("""(async()=>{
+                  setView("results");
+                  await loadResults();
+                  const metric={name:"Fixture",unit:"ms",curve:[[0,1],[100,6]],
+                    observations:[],P50:3.5,P70:4.5,P90:5.5,validSamples:6,requestedSamples:6};
+                  const plot=percentilePlot(metric);
+                  const box=document.getElementById("result-analysis");
                   box.hidden=false;
                   box.replaceChildren(node("div",{class:"percentile-grid"},node("article",{class:"percentile-card"},plot)));
+                  expandPercentilePlot(metric);
                 })()""")
                 if devtools.evaluate("document.documentElement.scrollWidth>innerWidth"):
                     raise AssertionError("Percentile plots overflow the mobile viewport")
-                print("Analysis gating, important metrics, percentile plots, duplicate-click protection and mobile chart layout: passed.")
+                if not devtools.evaluate("""(()=>{
+                  const dialog=document.querySelector("#percentile-dialog"),rect=dialog.getBoundingClientRect();
+                  return dialog.open && rect.left>=0 && rect.right<=innerWidth
+                    && rect.top>=0 && rect.bottom<=innerHeight;
+                })()"""):
+                    raise AssertionError("Enlarged percentile plot does not fit the mobile viewport")
+                devtools.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+                devtools.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+                time.sleep(0.1)
+                if devtools.evaluate("!!document.querySelector('#percentile-dialog')"):
+                    raise AssertionError("Escape did not close the enlarged percentile plot")
+                print("Analysis gating, collected rails/power/performance, percentile plots, duplicate-click protection and mobile chart layout: passed.")
                 if devtools.errors:
                     raise AssertionError(str(devtools.errors))
         finally:

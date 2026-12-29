@@ -20,15 +20,27 @@ TOOLS = [
         "csv": {"type": "string"}, "destination": {"type": "string"},
         "revision": {"type": "string"}, "summary": {"type": "string"},
     }, ["csv", "destination", "revision"]),
-    ("artifact", "Report an existing file for the UI. A finalized CSV must match the approved draft.", {
+    ("artifact", "Report an existing file for the UI. A finalized CSV must match the approved draft. "
+     "Use metrics only for raw duration CSV files in milliseconds, never JSON, Excel, PowerPoint or power rails. "
+     "Publish analysis manifests with analysis_report; generated JSON/Excel/PowerPoint files are reports.", {
         "path": {"type": "string"}, "kind": {"type": "string", "enum": [
             "spec", "code", "testplan", "config", "log", "report", "metrics",
         ]},
     }, ["path", "kind"]),
-    ("device", "Publish observed device/plan progress with evidence; reported observations are not independently verified.", {
+    ("device", "Publish observed device/plan progress during monitoring, not just at completion. "
+     "Keep cycles separate from core iterations. Supply scenario_id and iteration_statuses "
+     "with explicit one-based core iteration numbers when observed; never guess the next running iteration. "
+     "Reported observations are not independently verified.", {
         "profile": {"type": "string"}, "plan_id": {"type": ["integer", "string"]},
         "status": {"type": "string"}, "scenario": {"type": "string"},
         "cycle": {"type": "string"}, "iterations": {"type": "string"},
+        "scenario_id": {"type": "integer"},
+        "iteration_statuses": {"type": "array", "items": {
+            "type": "object", "properties": {
+                "iteration": {"type": "integer", "minimum": 1},
+                "status": {"type": "string", "enum": ["queued", "running", "pass", "fail", "terminated", "skipped"]},
+            }, "required": ["iteration", "status"], "additionalProperties": False,
+        }},
         "source": {"type": "string"}, "results_dir": {"type": "string"},
     }, ["profile", "status", "source"]),
     ("execution_result", "Report one actual completed workload invocation, never pooled cycles or inferred success. "

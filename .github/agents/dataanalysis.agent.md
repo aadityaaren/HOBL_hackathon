@@ -26,7 +26,7 @@ latest folders, guess identities, or silently choose a baseline.
 | `power_calculation_script` | Optional custom script for power data; defaults to the repository's `utilities\power_calculation.py`. |
 | `device_name` | Required for power; verified family from run metadata or supplied value consistent with it. Never infer from an arbitrary profile name. |
 | `baseline_manifest`, `candidate_manifest` | Both required for compare; explicitly selected versioned single-invocation JSON manifests. Distinct invocations of the same workload. |
-| `python_path` | Discover a real executable in an approved dedicated analysis environment; no pyenv shim. |
+| `python_path` | Use an explicitly supplied real executable read-only after checking dependencies; otherwise discover an approved dedicated analysis environment. No pyenv shim or shared-environment modification. |
 | Existing helper outputs/status | Optional handoff; verify/reuse identical reports rather than generating duplicates. |
 
 Ask once in a focused batch for unresolved required inputs or permissions.
@@ -37,9 +37,11 @@ Keep analysis status independent from workload status.
 
 - Manual analysis accepts any positive iteration count in one workload row:
   **1-4 iterations show only per-iteration values; 5 or more show percentile
-  summaries and plots.** `runs_per_trigger`, profiles, and separate plan cycles
-  must not be combined to reach the plotting threshold. The existing unattended
-  runner's automatic invocation threshold remains more than 5 iterations.
+  summaries and plots.** For a Factory UI analysis request, combine precisely
+  the completed trigger identities provided by the UI; the threshold applies
+  to their combined iteration count. Never add another run or profile. Outside
+  that explicit UI request, do not combine separate invocations. The existing
+  unattended runner's automatic invocation threshold remains more than 5 iterations.
 - Results must contain execution evidence for `power_light` or `perf_utc`.
   Analyze power only from `power_light`, performance only from `perf_utc`,
   and both when both ran. `run_report` or a run-type label alone is insufficient.
@@ -93,6 +95,13 @@ Invoke with an argument array, not an assembled command or eval. Analyze:
 <python.exe> -B <analyze_workload.py> --result-dir <result-folder> --workload <name> --profile <profile> --plan-id <id> --scenario-id <id> --iterations <N> [--power-calculation-script <script.py> --device-name <verified-family>]
 ```
 
+For a Factory UI request with multiple triggers, pass `--invocations-json` as
+one argument containing the exact provided JSON array. Each object has only
+`result_dir`, `workload`, `profile`, `plan_id`, `scenario_id`, and `iterations`.
+Do not combine this option with single-invocation options. The helper validates
+each trigger and compatible measurement settings, retains each iteration,
+and writes the combined report in the first trigger's result directory.
+
 Compare (do not mix with single-invocation flags):
 
 ```text
@@ -116,8 +125,9 @@ compare, verify manifest schemas and all recorded source/output hashes first.
 
 ### B. Analyze or compare
 
-- **Analyze:** verify exactly N terminal identity-matched iteration folders,
-  then invoke the helper once. Retain blank failed/missing values and outliers.
+- **Analyze:** verify exactly N terminal identity-matched iteration folders for
+  each supplied trigger, then invoke the helper once. Retain blank failed/missing
+  values and outliers. The UI's explicit trigger list is the only permitted group.
 - **Compare:** require the same workload, compatible measurement tools/settings
   and matching units. Match by metric group, exact name/occurrence and unit.
   Different calculation-script hashes block calculated-power comparison.
@@ -156,8 +166,11 @@ metric | it1 | it2 | it3 | ... | itN | P50 | P70 | P90 | CoV
 ```
 
 For 1-4 iterations, keep only `metric | it1 | ... | itN`, with no percentile or
-CoV columns. Return those specified metrics and their individual iteration
+CoV columns. Return every available metric and its individual iteration
 values in the UI, not percentile summaries or plots. Missing values stay blank.
+Do not restrict results to a predefined metric list or add rows for absent metrics.
+The UI includes the collected power rails, supported calculated power, and
+performance metrics in the same groups and order as the analyser workbook.
 
 Keep `Metrics` columns unchanged. Add a `Summary` sheet with run identity,
 requested/completed/passed counts, complete/incomplete metric counts,
@@ -176,8 +189,8 @@ Group `Metrics` rows in this order, with section headings and blank separators:
    from actual `Config.csv` design capacity and the script's per-run Total Power;
    never use a reference workbook's capacity or guessed battery metadata.
 
-When invoked by the Factory UI's Analyse action, use only its registered result
-identity/folder and request_id. No workload rerun or submission is authorized.
+When invoked by the Factory UI's Analyse action, use all and only its registered
+trigger identities/folders and request_id. No workload rerun or submission is authorized.
 Return the actual shared-helper manifest through the `factory-ui` bridge's
 `analysis_report` tool with that request_id. Propagate the bridge contract to
 children. Report missing dependencies/calculation inputs using ask_user in the

@@ -61,24 +61,46 @@ bootstraps an HttpOnly, SameSite session cookie. The host binds only to
    Approval is not execution permission. The bridge verifies
    saved content before recording the spec or accepting a generation handoff;
    execution handoff requires all four reported scenario files.
-5. **Results:** open separately or from the current run. Correlated
-   `*_PerfMetrics.csv` files, with the existing `perf_utc` fallback, load
-   automatically when reported. Manual CSV loading is labeled separately.
-   Metric names, original order, repeated occurrences and milliseconds are
-   preserved. Invalid/nonfinite/negative rows produce warnings, not zeros.
-6. **Analyse:** the executed-result box and Results Analysis page offer an
-   **Analyse** button after both Execution and Results report completion.
+5. **Results:** results, analysis controls and reports appear only on the
+   Results Analysis page. Click **View results analysis** or the **Results**
+   pipeline step in a run to open that run's results there, or open separately.
+   Select a run from the UI's run history; manual CSV and folder inputs are not
+   offered. On host restart, older completed analysis
+   views are rebuilt from their validated manifest without running an agent or
+   workload; matching report-artifact classifications are repaired. Missing or
+   changed report/provenance files block that refresh explicitly.
+6. **Analyse:** the executed-result box on the Results Analysis page offers an
+   **Analyse** button when all configured trigger iterations have completed.
    Workload-execute must publish each actual invocation through `execution_result`
    with its workload/profile/PlanID/ScenarioID, core iteration count, observed
    completed count, collected tools, parent result folder and evidence source.
-   Select a specific invocation when there are multiple cycles; they are never
-   pooled or replaced with the newest folders. Prepare, schedule-only, demo,
-   incomplete runs and missing power_light/perf_utc
-   evidence cannot start analysis.
+   All reported triggers belonging to the selected factory run are analysed
+   together, with each iteration retained separately. The number of reported
+   triggers must match the configured runs per trigger; missing or incompatible
+   triggers block analysis instead of selecting other folders. Prepare,
+   schedule-only, demo, incomplete runs and missing power_light/perf_utc
+   evidence cannot start analysis. Execution or Results stage reporting may
+   remain blocked; the issue stays visible and analysis does not clear it.
+   The host still verifies each actual result folder and iteration evidence
+   before launching analysis; active folders or missing evidence block it.
+
+The results page leads with compact completed-trigger, reported-iteration and
+passed-trigger counts. Expand **Plans and iterations** for the Plan ID, Scenario
+ID and analysis-column mapping for each trigger. Completed execution evidence
+and earlier Results-reporting blockers are kept in collapsed details once a
+validated analysis exists; active blockers and analysis failures remain visible.
+The run workspace and history use the recorded execution outcome, not the
+connection state of an ended agent session. A matching validated report moves
+earlier blocked Results messages into expandable history without deleting them
+or changing the stored stage records. Missing triggers, failed execution and
+unmatched analyses do not resolve blockers. Request notices can be dismissed
+and clear when navigating to another view or successfully selecting a run.
 
 The click invokes the repository's **dataanalysis** agent (through an idle
 orchestrator session, or directly in a fresh analysis-only session if disconnected).
 It uses the existing shared analysis helper and never submits or reruns workloads.
+The host supplies its actual Python executable for a read-only dependency check
+and analysis; missing dependencies require an approved dedicated environment.
 Double clicks reuse the pending request. Dependency/calculation questions stay in
 the same run workspace; use **Answer analysis question** to open them.
 
@@ -89,25 +111,32 @@ supplied to the agent when needed, and is passed to the shared helper's
 `--power-calculation-script` override. Device-family metadata is still required.
 
 The agent returns the saved manifest through `analysis_report`. Before display,
-the host checks the exact selected invocation, per-iteration provenance,
-source/report hashes, and Excel/PowerPoint locations inside the approved result
-folder. Missing or invalid reports are explicitly blocked, not treated as success.
+the host checks every reported trigger, per-iteration provenance, source/report
+hashes, and Excel/PowerPoint locations inside the first approved result folder.
+Missing or invalid reports are explicitly blocked, not treated as success.
 The actual result folder must be an approved artifact root (or inside the repository
 or UI data directory). No broad drive approval or remote document-state checks
 are introduced. Older runs without an explicit invocation report cannot be
 automatically mapped by timestamps; have workload-execute report their identity.
 
-For **1-4 iterations**, the UI displays only the specified metrics' per-iteration
-values (`it1` through `itN`), without percentile summaries or plots.
-For **5 or more iterations**, it displays P50/P70/P90, CoV, n/N and percentile
-plots for the important power and performance
-metrics from the supplied consumer-multitasker reference: SoC, Memory, Display,
-System Power and Battery Life; Office launches, Edge launch/page load, Start launch,
-File Explorer, Snipping Tool, Type-to-Search, Search Full Activation, Explorer
-Input Delay, and Teams FPS/video dimensions. Missing names show **Unavailable**.
-Original metric names/occurrences are retained; all other measured metrics remain
-available in an expandable section. The reference's numeric measurements and
-battery capacity are not copied into reports.
+Results without registered invocation identities cannot be automatically
+associated with an older run; investigate missing evidence rather than guessing.
+
+The UI shows only metrics with collected values, without a predefined metric list
+or rows for absent metrics. Like the analyser workbook, results are grouped as
+**Power rails**, **Power calculations**, and **Performance metrics**, retaining
+original names, occurrences, order and units. Empty groups are omitted.
+Measured zero values remain visible; gaps within a collected metric stay blank,
+without shifting iteration columns or inventing zeros.
+For **1-4 iterations**, tables show per-iteration values (`it1` through `itN`),
+without percentile summaries or plots. For **5 or more iterations**, the tables
+also show P50/P70/P90, CoV and n/N. A **Percentile plots** section at the end,
+after all metric tables, shows every available metric, grouped in the same order.
+Click a plot (or focus it and press Enter) to open an enlarged view. Close it
+with **Close** or Escape; its values and percentile markers stay unchanged.
+Rails and nonstandard performance measurements are not
+hidden in an "other" section. Reference measurements and battery capacity are
+never copied into reports.
 
 For 5 or more iterations, percentile plots use measured iteration values, inclusive interpolation over
 0-100, raw observations, retained IQR outliers and P50/P70/P90 markers. Power,
@@ -117,7 +146,7 @@ box and stay in the actual result folder. Analysis status remains independent
 from workload status. Restarting the host never replays an analysis request.
 
 One live Agency session is supported at a time. Stop it before another real run.
-The history list shows the most recent 200 runs; older records remain in SQLite.
+The history list includes all runs recorded in the UI data directory.
 History and pending requests survive browser reload. Reusing inputs requires a
 new unused workload name, explicit target selection, and a new Start action.
 Host restart marks unfinished sessions disconnected and expires their questions:
@@ -175,6 +204,27 @@ telemetry. ACP `used`/`size` describes context occupancy, not billing. This buil
 rejects `--usage-output-file` together with `--acp`; the host does not use it,
 invent dollar costs, or convert tokens/credits into currency.
 
+### Running iterations and result collection
+
+Results Analysis shows **Execution progress** while a workload is in progress,
+including the reported cycle, PlanID, ScenarioID, one-based core iteration
+statuses, evidence source and last-report timestamps. Agent `device` updates can
+include `scenario_id` and `iteration_statuses` (`iteration`, `status`). Statuses
+are `queued`, `running`, `pass`, `fail`, `terminated` or `skipped`. Updates merge
+by invocation and iteration, persist across reload, and retain earlier cycles.
+Unreported iterations are **Not reported**, not assumed queued or running.
+Ten cycles of one core iteration are never displayed as ten core iterations.
+Legacy observations still show their reported cycle/count text; they do not
+identify the next running iteration. A disconnected host shows last-reported
+progress, not current live state.
+
+Waiting for remaining iterations is normal execution progress, not a blocker.
+When execution is explicitly working, a results-only blocker does not change
+the primary run status to Blocked: execution remains **Running** and the actual
+reporting/approval warning remains visible separately. Real execution blockers
+and failures still take priority. Analyse stays disabled until execution and
+result collection finish; no completion or success is inferred from progress.
+
 **Stopping Agency, closing the browser, or stopping this host does not cancel
 remote plans, disable scheduled tasks, or stop DUT applications.** No remote
 cancel button is provided. Prepare mode does not authorize submission or
@@ -196,8 +246,7 @@ File previews require an artifact reported for that run, resolved inside the
 repository, UI data directory, or an explicitly approved additional artifact
 root. Add specific existing external results/log folders before starting.
 Paths are resolved before containment checks, including links. Do not approve a
-whole drive or home directory. Missing/external metrics can instead be selected
-manually through the browser.
+whole drive or home directory. Manual folder and CSV selection are not offered.
 
 ## Validation
 

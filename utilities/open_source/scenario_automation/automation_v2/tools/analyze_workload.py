@@ -195,6 +195,25 @@ def validate_result(result: dict) -> None:
                 not all(isinstance(key, str) and isinstance(value, str)
                         for key, value in context["measurementSettings"].items())):
             raise ValueError("Invalid profile, device or measurement settings.")
+        invocations = context.get("invocations")
+        if invocations is not None:
+            if (not isinstance(invocations, list) or not invocations or
+                    any(not isinstance(item, dict) or set(item) != {
+                        "result_dir", "workload", "profile", "plan_id", "scenario_id", "iterations"
+                    } for item in invocations)):
+                raise ValueError("Invalid grouped invocation provenance.")
+            if (any(item["workload"] != context["workload"] or
+                    item["profile"] != context["profile"] or
+                    not isinstance(item["result_dir"], str) or
+                    not Path(item["result_dir"]).is_absolute() or
+                    any(type(item[key]) is not int or item[key] < 1
+                        for key in ("plan_id", "scenario_id", "iterations"))
+                    for item in invocations) or
+                    sum(item["iterations"] for item in invocations) != counts["requested"] or
+                    len({(item["plan_id"], item["scenario_id"]) for item in invocations}) != len(invocations) or
+                    (invocations[0]["plan_id"], invocations[0]["scenario_id"]) !=
+                    (context["planId"], context["scenarioId"])):
+                raise ValueError("Grouped invocation identities or counts do not match the report.")
         for hashes in (context["sources"], result["outputHashes"]):
             if (not isinstance(hashes, dict) or
                     not all(isinstance(name, str) and Path(name).is_absolute() and
@@ -570,7 +589,9 @@ def write_excel(path: Path, metrics: list[Metric], runs: list[Run],
     for row in [
         ("Analysis status", "partial" if issues else "pass"),
         ("Workload", context["workload"]), ("Profile", context["profile"] or "Unknown"),
-        ("PlanID", context["planId"]), ("ScenarioID", context["scenarioId"]),
+        ("PlanID", f"{len(context['invocations'])} triggers (see Sources)"
+         if "invocations" in context else context["planId"]),
+        ("ScenarioID", "Multiple (see Sources)" if "invocations" in context else context["scenarioId"]),
         ("Requested iterations", context["iterations"]), ("Completed iterations", len(runs)),
         ("Passed iterations", sum(run.status == "PASS" for run in runs)),
         ("Metrics", len(metrics)),
@@ -590,9 +611,11 @@ def write_excel(path: Path, metrics: list[Metric], runs: list[Run],
     summary.column_dimensions["A"].width = 65
     summary.column_dimensions["B"].width = 25
     provenance = workbook.create_sheet("Sources")
-    provenance.append(["Iteration", "Run directory", "Status", "Measurement tools"])
+    provenance.append(["Iteration", "Run directory", "Status", "Measurement tools", "PlanID", "ScenarioID"])
     for index, run in enumerate(runs, 1):
-        provenance.append([f"it{index}", None, run.status, " ".join(sorted(run.tools))])
+        provenance.append([f"it{index}", None, run.status, " ".join(sorted(run.tools)),
+                           run.parameters.get("dashboard_plan_id"),
+                           run.parameters.get("dashboard_scenario_id")])
         excel_text(provenance.cell(provenance.max_row, 2), str(run.directory))
     notes = workbook.create_sheet("Notes")
     for key, value in context.items():
@@ -631,8 +654,11 @@ def write_powerpoint(path: Path, metrics: list[Metric], iterations: int,
     overview = presentation.slides.add_slide(presentation.slide_layouts[1])
     overview.shapes.title.text = f"{context['workload']} - " + (
         "percentile analysis" if show_percentiles else "per-iteration metrics")
+    identity = (f"{len(context['invocations'])} triggers (see Excel Sources)"
+                if "invocations" in context else
+                f"Plan {context['planId']} / Scenario {context['scenarioId']}")
     overview.placeholders[1].text = (
-        f"Plan {context['planId']} / Scenario {context['scenarioId']}\n"
+        f"{identity}\n"
         f"{iterations} iterations; {len(metrics)} metrics\n"
         f"Status: {'partial' if issues else 'pass'}; {len(issues)} data-quality notes\n"
         + ("P50 / P70 / P90: inclusive linear interpolation\n"
@@ -712,22 +738,55 @@ def write_powerpoint(path: Path, metrics: list[Metric], iterations: int,
 
 def analyze(root: Path, workload: str, plan_id: int, scenario_id: int,
             iterations: int, power_script: Optional[Path] = None,
-            device_name: str = "", profile: str = "") -> dict:
+            device_name: str = "", profile: str = "",
+            invocations: Optional[list[dict]] = None) -> dict:
     if type(iterations) is not int or iterations < 1:
         raise ValueError("Dataanalysis requires a positive integer iteration count.")
-    if plan_id < 1 or scenario_id < 1 or not re.fullmatch(r"[a-zA-Z0-9_]+", workload):
+    if (type(plan_id) is not int or plan_id < 1 or type(scenario_id) is not int or scenario_id < 1
+            or not isinstance(workload, str) or not re.fullmatch(r"[a-zA-Z0-9_]+", workload)):
         raise ValueError("Invalid workload, PlanID, or ScenarioID.")
     root = root.resolve(strict=True)
     if not root.is_dir():
         raise ValueError(f"Not a result folder: {root}")
     if power_script is not None:
         power_script = power_script.resolve(strict=True)
-    stem = f"{workload}_plan{plan_id}_scenario{scenario_id}_analysis"
+    if invocations is None:
+        selected = [{"result_dir": str(root), "workload": workload, "profile": profile or None,
+                     "plan_id": plan_id, "scenario_id": scenario_id, "iterations": iterations}]
+    else:
+        if not isinstance(invocations, list) or not invocations:
+            raise ValueError("At least one completed invocation is required.")
+        selected = []
+        for item in invocations:
+            if not isinstance(item, dict) or set(item) != {
+                    "result_dir", "workload", "profile", "plan_id", "scenario_id", "iterations"}:
+                raise ValueError("Invalid invocation identity.")
+            if (item["workload"] != workload or item["profile"] != (profile or None) or
+                    any(type(item[key]) is not int or item[key] < 1
+                        for key in ("plan_id", "scenario_id", "iterations")) or
+                    not isinstance(item["result_dir"], str) or not Path(item["result_dir"]).is_absolute()):
+                raise ValueError("Grouped invocations must have matching workload/profile and valid identities.")
+            directory = Path(item["result_dir"]).resolve(strict=True)
+            if not directory.is_dir():
+                raise ValueError(f"Not a result folder: {directory}")
+            selected.append(dict(item, result_dir=str(directory)))
+        if (len({(item["plan_id"], item["scenario_id"]) for item in selected}) != len(selected) or
+                sum(item["iterations"] for item in selected) != iterations or
+                (selected[0]["plan_id"], selected[0]["scenario_id"], selected[0]["result_dir"]) !=
+                (plan_id, scenario_id, str(root))):
+            raise ValueError("Grouped invocation identities, output folder or iteration count conflict.")
+    stem = f"{workload}_plan{plan_id}_scenario{scenario_id}_" + (
+        "combined_analysis" if len(selected) > 1 else "analysis")
     lock = root / f".{stem}.lock"
     with lock.open("x", encoding="utf-8"):
         pass
     try:
-        runs = discover_runs(root, workload, plan_id, scenario_id, iterations)
+        runs = []
+        for item in selected:
+            runs.extend(discover_runs(Path(item["result_dir"]), workload, item["plan_id"],
+                                      item["scenario_id"], item["iterations"]))
+        if len({run.directory.resolve() for run in runs}) != len(runs):
+            raise ValueError("The same iteration folder appears in multiple invocations.")
         if power_script is None and any("power_light" in run.tools for run in runs):
             power_script = DEFAULT_POWER_CALCULATION_SCRIPT.resolve(strict=True)
         devices = {run.parameters["dut_type"] for run in runs if run.parameters.get("dut_type")}
@@ -767,6 +826,8 @@ def analyze(root: Path, workload: str, plan_id: int, scenario_id: int,
             "sources": {str(path): hashlib.sha256(path.read_bytes()).hexdigest()
                         for path in inputs},
         }
+        if len(selected) > 1:
+            context["invocations"] = selected
         manifest, excel, powerpoint, previous = output_paths(root, stem, context)
         if previous is not None:
             return previous
@@ -1026,6 +1087,8 @@ def compare(baseline_manifest: Path, candidate_manifest: Path) -> dict:
     candidate_manifest = candidate_manifest.resolve(strict=True)
     baseline = load_analysis_manifest(baseline_manifest)
     candidate = load_analysis_manifest(candidate_manifest)
+    if "invocations" in baseline["context"] or "invocations" in candidate["context"]:
+        raise ValueError("Comparison of combined trigger analyses is not supported.")
     before, after = baseline["context"], candidate["context"]
     if min(before["iterations"], after["iterations"]) < 5:
         raise ValueError("Percentile comparisons require 5 or more iterations in each invocation.")
@@ -1137,6 +1200,8 @@ def main() -> int:
     parser.add_argument("--plan-id", type=int)
     parser.add_argument("--scenario-id", type=int)
     parser.add_argument("--iterations", type=int)
+    parser.add_argument("--invocations-json",
+                        help="JSON array of exact completed trigger identities for a combined analysis.")
     parser.add_argument("--power-calculation-script", type=Path,
                         help="Custom power script; defaults to the repository utilities\\power_calculation.py for power data.")
     parser.add_argument("--device-name", default="")
@@ -1154,7 +1219,7 @@ def main() -> int:
             if any(value is not None for value in (
                     args.result_dir, args.workload, args.plan_id, args.scenario_id, args.iterations,
                     args.power_calculation_script, args.baseline_manifest,
-                    args.candidate_manifest)) or args.device_name or args.profile:
+                    args.candidate_manifest, args.invocations_json)) or args.device_name or args.profile:
                 raise ValueError("Do not mix --check-dependencies with analysis or comparison inputs.")
             import openpyxl
             import pptx
@@ -1169,22 +1234,43 @@ def main() -> int:
                 raise ValueError("Both --baseline-manifest and --candidate-manifest are required.")
             if any(value is not None for value in (
                     args.result_dir, args.workload, args.plan_id, args.scenario_id,
-                    args.iterations, args.power_calculation_script)) or args.device_name or args.profile:
+                    args.iterations, args.power_calculation_script, args.invocations_json)) or args.device_name or args.profile:
                 raise ValueError("Do not mix comparison manifests with single-invocation arguments.")
             context = {"baselineManifest": str(args.baseline_manifest),
                        "candidateManifest": str(args.candidate_manifest)}
             result = compare(args.baseline_manifest, args.candidate_manifest)
         else:
-            context = {"workload": args.workload, "profile": args.profile or None,
-                       "planId": args.plan_id, "scenarioId": args.scenario_id,
-                       "iterations": args.iterations}
-            if any(value is None for value in (
-                    args.result_dir, args.workload, args.plan_id, args.scenario_id, args.iterations)):
-                raise ValueError("--result-dir, --workload, --plan-id, --scenario-id and --iterations are required")
-            result = analyze(
-                args.result_dir, args.workload, args.plan_id, args.scenario_id, args.iterations,
-                args.power_calculation_script, args.device_name, args.profile,
-            )
+            if args.invocations_json is not None:
+                if any(value is not None for value in (
+                        args.result_dir, args.workload, args.plan_id, args.scenario_id, args.iterations)) or args.profile:
+                    raise ValueError("Do not mix grouped invocations with single-invocation arguments.")
+                selected = json.loads(args.invocations_json)
+                required = {"result_dir", "workload", "profile", "plan_id", "scenario_id", "iterations"}
+                if (not isinstance(selected, list) or not selected or
+                        any(not isinstance(item, dict) or set(item) != required for item in selected) or
+                        any(not isinstance(item["result_dir"], str) or
+                            not isinstance(item["workload"], str) or
+                            (item["profile"] is not None and not isinstance(item["profile"], str)) or
+                            any(type(item[key]) is not int or item[key] < 1
+                                for key in ("plan_id", "scenario_id", "iterations"))
+                            for item in selected)):
+                    raise ValueError("Invalid grouped invocation identities.")
+                first = selected[0]
+                result = analyze(Path(first["result_dir"]), first["workload"], first["plan_id"],
+                                 first["scenario_id"], sum(item["iterations"] for item in selected),
+                                 args.power_calculation_script, args.device_name, first["profile"] or "",
+                                 invocations=selected)
+            else:
+                context = {"workload": args.workload, "profile": args.profile or None,
+                           "planId": args.plan_id, "scenarioId": args.scenario_id,
+                           "iterations": args.iterations}
+                if any(value is None for value in (
+                        args.result_dir, args.workload, args.plan_id, args.scenario_id, args.iterations)):
+                    raise ValueError("--result-dir, --workload, --plan-id, --scenario-id and --iterations are required")
+                result = analyze(
+                    args.result_dir, args.workload, args.plan_id, args.scenario_id, args.iterations,
+                    args.power_calculation_script, args.device_name, args.profile,
+                )
         validate_result(result)
         print(json.dumps(result, indent=2, allow_nan=False))
         for issue in result["issues"]:

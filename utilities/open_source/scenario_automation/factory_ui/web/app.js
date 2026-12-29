@@ -3,11 +3,11 @@
 const $ = id => document.getElementById(id);
 const state = {
   health: null, runs: [], run: null, requests: [], events: [], cursor: 0,
-  view: "runs", metrics: null, starting: false, startRequest: null, submittedAnswers: new Set(),
+  view: "runs", starting: false, startRequest: null, submittedAnswers: new Set(),
   questionKey: null, specKey: "", polling: false, inputEpoch: 0, resultsEpoch: 0, selectionEpoch: 0,
   timingEvents: [], historyComplete: false, pipelineKey: "", pipelineFocus: "",
   attentionKey: "",
-  resultChoices: new Map(), analysisKeys: new Map(), analysisSubmitting: new Set(), resultRun: null,
+  analysisKeys: new Map(), analysisSubmitting: new Set(), resultRun: null,
 };
 const STAGES = [["inputs", "Inputs"], ["specification", "Specification"], ["generation", "Generation"], ["execution", "Execution"], ["results", "Results"]];
 const FACTORY_AGENTS = ["workload-orchestrator", "specgen", "workloadgen", "workload-execute", "dataanalysis"];
@@ -15,13 +15,49 @@ const FACTORY_AGENTS = ["workload-orchestrator", "specgen", "workloadgen", "work
 function runIssues(run) {
   return Object.values(run.attention || {}).filter(issue => FACTORY_AGENTS.includes(issue.agent) && ["blocked", "failed"].includes(issue.status));
 }
+function executionOutcome(run) {
+  const results = run.results || [];
+  if (run.demo || !["run_now", "both"].includes(run.inputs?.execution_mode)
+      || results.length !== (run.inputs.runs_per_trigger || 1)
+      || results.some(result => !["pass", "fail", "terminated", "skipped"].includes(result.status)
+        || result.iterations !== run.inputs.iterations || result.completed_iterations !== result.iterations)) return null;
+  return ["fail", "terminated", "skipped"].find(status => results.some(result => result.status === status)) || "pass";
+}
+function matchingAnalysis(run) {
+  const results = run.results || [];
+  const ids = run.analysis?.result_ids || (run.analysis?.result_id ? [run.analysis.result_id] : []);
+  return ids.length === results.length && results.length === (run.inputs.runs_per_trigger || 1)
+    && ids.every((id, index) => id === results[index].id) ? run.analysis : null;
+}
+function historicalIssue(run, issue) {
+  const analysis = matchingAnalysis(run);
+  return issue.stage === "results" && issue.status === "blocked" && executionOutcome(run) !== null
+    && ["pass", "partial"].includes(analysis?.status) && Boolean(analysis.report);
+}
+function currentRunIssues(run) {
+  return runIssues(run).filter(issue => !historicalIssue(run, issue));
+}
 function issueStatus(issues) {
   return issues.some(issue => issue.status === "failed") ? "failed" : issues.length ? "blocked" : null;
 }
+function executionIsRunning(run) {
+  if (["finished", "failed", "disconnected", "interrupted"].includes(run.status)
+      || ["finished", "failed", "blocked"].includes(run.stage_status?.execution)
+      || runIssues(run).some(issue => issue.stage === "execution")) return false;
+  return run.stage_status?.execution === "working"
+    || (run.device?.source && ["running", "active", "working"].includes(run.device.status))
+    || (run.execution_progress || []).some(p => p.source && ["running", "active", "working"].includes(p.status));
+}
 function runStatus(run) {
+  const running = executionIsRunning(run);
+  const issues = currentRunIssues(run).filter(issue => !(running && issue.stage === "results" && issue.status === "blocked"));
+  const status = issueStatus(issues);
+  if (status === "failed") return status;
+  if (["needs_input", "awaiting_approval"].includes(run.status)) return run.status;
+  const outcome = executionOutcome(run);
+  if (outcome) return status || outcome;
   if (["failed", "disconnected", "interrupted"].includes(run.status)) return run.status;
-  const issues = runIssues(run), status = issueStatus(issues);
-  return status === "failed" ? status : ["needs_input", "awaiting_approval"].includes(run.status) ? run.status : status || run.status;
+  return status || (running ? "running" : run.status);
 }
 function canonicalAgent(run, id) {
   if (FACTORY_AGENTS.includes(id)) return id;
@@ -34,10 +70,10 @@ function questionAgent(q) {
 
 function statusTone(value) {
   const status = String(value || "").toLowerCase().replaceAll("_", " ");
-  if (["failed", "disconnected", "interrupted", "error"].includes(status)) return "error";
+  if (["failed", "fail", "terminated", "disconnected", "interrupted", "error"].includes(status)) return "error";
   if (["needs input", "awaiting approval", "blocked", "waiting for user", "waiting for you", "changes requested", "approval required"].includes(status)) return "waiting";
-  if (["finished", "approved", "completed"].includes(status)) return "success";
-  if (["working", "starting", "queued", "connected", "ready", "waiting for child", "checking"].includes(status)) return "active";
+  if (["finished", "pass", "approved", "completed", "analysis ready"].includes(status)) return "success";
+  if (["running", "active", "working", "starting", "queued", "connected", "ready", "waiting for child", "checking"].includes(status)) return "active";
   return "neutral";
 }
 
@@ -140,8 +176,12 @@ function renderPipeline() {
   const pending = state.requests.some(q => q.status === "pending");
   const labels = STAGES.map(([id]) => {
     const s = timing[id];
-    const issue = issueStatus(runIssues(r).filter(issue => issue.stage === id));
+    const issue = issueStatus(currentRunIssues(r).filter(issue => issue.stage === id));
     if (issue) return issue;
+    const outcome = executionOutcome(r), analysis = matchingAnalysis(r);
+    if (id === "execution" && outcome) return "finished";
+    if (id === "results" && outcome && analysis?.report
+        && ["pass", "partial"].includes(analysis.status)) return "finished";
     if (id === r.stage) {
       if (["failed", "disconnected", "interrupted"].includes(r.status)) return r.status;
       if (s.status === "failed") return "failed";
@@ -161,7 +201,8 @@ function renderPipeline() {
         class: `pipeline-step tone-${tone} ${current ? "is-current" : ""}`,
         "aria-current": current ? "step" : null, "data-stage": id,
       }, node("span", {class: "step-number", "aria-hidden": "true"}, label === "finished" ? "\u2713" : index + 1),
-      node("div", {class: "step-content"}, node("strong", {}, title),
+      node("div", {class: "step-content"}, id === "results"
+        ? button(title, openRunResults, "link-button") : node("strong", {}, title),
         node("span", {class: "step-state"}, `${current ? "Current \u00b7 " : ""}${label.replaceAll("_", " ")}`),
         node("span", {class: "step-time", "data-stage-time": id}),
         node("span", {class: "step-wait", "data-stage-wait": id})));
@@ -204,7 +245,10 @@ function node(tag, attrs = {}, ...children) {
 function button(text, action, kind = "quiet") {
   return node("button", {type: "button", class: kind, onclick: () => safe(action)}, text);
 }
-function notice(text = "") { $("notice").textContent = text; $("notice").hidden = !text; }
+function notice(text = "") {
+  $("notice").replaceChildren(...(text ? [node("span", {}, text), button("Dismiss", () => notice())] : []));
+  $("notice").hidden = !text;
+}
 async function safe(action) {
   try { await action(); } catch (error) { notice(error.message || String(error)); }
 }
@@ -237,12 +281,17 @@ function empty(title, detail) {
   return node("div", {class: "empty"}, node("h3", {}, title), node("p", {}, detail));
 }
 function setView(view) {
+  if (state.view !== view) notice();
   state.view = view;
   document.querySelectorAll(".view").forEach(v => { v.hidden = v.id !== `view-${view}`; });
   document.querySelectorAll("[data-view]").forEach(b => b.classList.toggle("active", b.dataset.view === view));
   $("breadcrumb").textContent = {runs: "Runs", new: "New run", workspace: "Run workspace", results: "Results analysis", settings: "Environment"}[view];
   if (view === "results") safe(loadResults);
   if (view === "workspace") renderPipeline();
+}
+function openRunResults() {
+  $("result-run").value = state.run.id;
+  setView("results");
 }
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;
@@ -287,7 +336,7 @@ async function refreshRuns() {
   renderRuns();
   const selected = $("result-run").value || state.run?.id || "";
   $("result-run").replaceChildren(node("option", {value: ""}, "Select a run"),
-    ...state.runs.map(r => node("option", {value: r.id}, `${r.inputs.workload_name}${r.demo ? " [FIXTURE]" : ""} / ${r.inputs.profile}`)));
+    ...state.runs.map(r => node("option", {value: r.id}, `${r.inputs.workload_name}${r.demo ? " [FIXTURE]" : ""} / ${r.inputs.profile} / ${formatTime(r.created)}`)));
   $("result-run").value = selected;
 }
 function renderRuns() {
@@ -313,6 +362,7 @@ async function selectRun(id, workspace = true) {
   localStorage.setItem("factoryRun", id);
   await updateRun();
   if (selection !== state.selectionEpoch) return;
+  notice();
   if (workspace) setView("workspace");
 }
 async function updateRun() {
@@ -337,7 +387,7 @@ async function updateRun() {
 
 function renderWorkspace() {
   const r = state.run;
-  const issues = runIssues(r);
+  const issues = currentRunIssues(r);
   $("run-title").textContent = r.inputs.workload_name;
   $("run-label").textContent = r.demo ? "DEMO RUN" : "FACTORY RUN";
   $("run-subtitle").textContent = `${r.inputs.profile} / ${r.inputs.run_type} / ${r.inputs.execution_mode}`;
@@ -379,41 +429,82 @@ function renderWorkspace() {
     renderSpec(specs.at(-1));
   }
   const feedback = $("run-feedback");
-  feedback.hidden = !["disconnected", "interrupted"].includes(r.status) && !(r.status === "failed" && !issues.length);
+  feedback.hidden = Boolean(executionOutcome(r))
+    || (!["disconnected", "interrupted"].includes(r.status) && !(r.status === "failed" && !issues.length));
   feedback.textContent = r.status === "interrupted" ? "Agent session stopped. Remote work and schedules were not cancelled."
     : r.status === "disconnected" ? "Agency disconnected. Work has not been restarted."
     : "The agent session failed without reporting a reason. Check the Environment page before starting another run.";
   const needsSpec = specs.at(-1)?.status === "pending";
   $("run-calm").hidden = issues.length > 0 || pending.length > 0 || needsSpec || !feedback.hidden;
-  $("run-calm").textContent = r.status === "finished" ? "Agent work finished."
+  $("run-calm").textContent = executionOutcome(r) === "pass" ? "All requested workload iterations passed. Open results analysis to review the report."
+    : executionOutcome(r) ? "Execution completed with non-passing results. Open results analysis for the recorded outcomes."
+    : r.status === "finished" ? "Agent work finished."
     : r.status === "idle" ? "Agent idle. No question is waiting for your answer."
     : "No action needed. Questions and spec approval will appear here.";
-  renderResultAnalysis($("executed-result"), r);
+  $("open-results").hidden = !(r.results || []).length && !["execution", "results"].includes(r.stage);
   if (state.resultRun?.id === r.id) {
     state.resultRun = r;
     renderResultAnalysis($("result-analysis"), r);
   }
 }
 
-function analysisReason(run, result) {
+function analysisReason(run, results) {
   if (run.demo || !["run_now", "both"].includes(run.inputs.execution_mode)) return "No workload was executed in this mode.";
-  if (["execution", "results"].some(stage => run.stage_status?.[stage] !== "finished")) return "Wait for Execution and Results to finish.";
-  if (!result) return "Select an explicitly reported executed invocation.";
-  if (result.completed_iterations !== result.iterations) return "Not all requested iterations have completed.";
-  if (!result.tools.some(t => ["power_light", "perf_utc"].includes(t))) return "No power_light or perf_utc measurements were collected.";
-  if (runIssues(run).some(issue => ["execution", "results"].includes(issue.stage))) return "Resolve the execution/results blocker before analysis.";
+  if (results.length !== (run.inputs.runs_per_trigger || 1)) return `Expected ${run.inputs.runs_per_trigger || 1} reported trigger results; found ${results.length}.`;
+  if (results.some(result => !["pass", "fail", "terminated", "skipped"].includes(result.status)
+      || result.iterations !== run.inputs.iterations || result.completed_iterations !== result.iterations)) return "Not all requested trigger iterations have completed.";
+  if (results.some(result => !result.tools.some(t => ["power_light", "perf_utc"].includes(t)))) return "Each trigger needs collected power_light or perf_utc measurements.";
   return null;
 }
 
-async function analyseResult(runId, resultId) {
+function renderExecutionProgress(run) {
+  const observations = run.execution_progress || [];
+  const device = run.device;
+  if (!observations.length && !device?.source && !executionIsRunning(run)) return null;
+  const running = executionIsRunning(run);
+  const section = node("section", {"aria-label": "Execution progress"},
+    node("div", {class: "panel-title"}, node("h3", {}, "Execution progress"),
+      badge(running ? "Running" : "Last reported progress")));
+  if (!observations.length && device?.source) {
+    section.append(node("p", {}, `Cycle: ${device.cycle || "Not reported"} / Plan: ${device.plan_id || "Not reported"} / ${device.status}`),
+      node("p", {}, `Core iterations (reported): ${device.iterations || "Not reported"}`),
+      node("p", {class: "small"}, `Last reported ${formatTime(device.at)} / Source: ${device.source}`));
+  }
+  for (const observed of observations) {
+    const invocation = (run.results || []).find(r => r.id === observed.id);
+    const terminal = invocation || ["pass", "fail", "terminated", "skipped"].includes(observed.status);
+    const states = new Map(observed.iteration_statuses.map(item => [item.iteration, item]));
+    const rows = Array.from({length: observed.total_iterations}, (_, index) => {
+      const number = index + 1, item = states.get(number);
+      let label = item?.status || "Not reported";
+      if (item && ["running", "queued"].includes(item.status)) {
+        if (terminal) label = "Not reported at completion";
+        else if (!running) label = `Last reported ${item.status}`;
+      }
+      return [number, badge(label), formatTime(item?.at)];
+    });
+    section.append(node("h4", {}, `Cycle ${observed.cycle || "not reported"} / Plan ${observed.plan_id} / Scenario ${observed.scenario_id}`),
+      node("p", {class: "small"}, `Invocation: ${invocation?.status || observed.status} / Last reported ${formatTime(observed.at)} / Source: ${observed.source}`),
+      table(["Core iteration", "Status", "Last reported"], rows));
+  }
+  const identified = observations.some(p => !(run.results || []).some(r => r.id === p.id)
+    && !["pass", "fail", "terminated", "skipped"].includes(p.status)
+    && p.iteration_statuses.some(item => item.status === "running"));
+  if (running && !identified) section.append(node("p", {class: "muted"}, "Current running iteration not reported. Completed counts do not identify the next running iteration."));
+  if (!running && ["disconnected", "interrupted"].includes(run.status)) {
+    section.append(node("p", {class: "fixture-banner"}, "The agent is disconnected; this is the last reported progress, not live device telemetry."));
+  }
+  return section;
+}
+
+async function analyseResult(runId) {
   if (state.analysisSubmitting.has(runId)) return;
   state.analysisSubmitting.add(runId);
   try {
-    const analysis = await api("/api/analyse", {run_id: runId, result_id: resultId});
+    const analysis = await api("/api/analyse", {run_id: runId});
     notice();
     if (state.run?.id === runId) {
       state.run.analysis = analysis;
-      renderResultAnalysis($("executed-result"), state.run);
     }
     if (state.resultRun?.id === runId) {
       state.resultRun.analysis = analysis;
@@ -430,45 +521,77 @@ function renderResultAnalysis(target, run) {
   const results = run.results || [];
   target.hidden = !results.length && !["execution", "results"].includes(run.stage);
   if (target.hidden) return;
-  let selected = state.resultChoices.get(run.id);
-  if (!selected && results.length === 1) selected = results[0].id;
-  const result = results.find(r => r.id === selected);
-  const analysis = run.analysis?.result_id === selected ? run.analysis : null;
-  const reason = analysisReason(run, result);
-  const key = JSON.stringify([run.id, results, selected, reason, analysis, run.status]);
+  const analysis = matchingAnalysis(run);
+  const analysisMatches = Boolean(analysis);
+  const reason = analysisReason(run, results);
+  const key = JSON.stringify([run.id, results, reason, run.analysis, run.status,
+    run.device, run.execution_progress, run.stage_status, run.attention]);
   if (state.analysisKeys.get(target.id) === key) return;
   state.analysisKeys.set(target.id, key);
-  const select = node("select", {"aria-label": "Executed invocation"},
-    node("option", {value: ""}, "Select an executed invocation"),
-    results.map(r => node("option", {value: r.id}, `Plan ${r.plan_id} / Scenario ${r.scenario_id} / ${r.status} / ${r.completed_iterations}/${r.iterations} iterations`)));
-  select.value = selected || "";
-  select.disabled = run.analysis?.status === "working";
-  select.onchange = () => {
-    state.resultChoices.set(run.id, select.value);
-    renderResultAnalysis(target, run);
-    const other = target.id === "executed-result" ? $("result-analysis") : $("executed-result");
-    const otherRun = other.id === "executed-result" ? state.run : state.resultRun;
-    if (otherRun?.id === run.id) renderResultAnalysis(other, otherRun);
-  };
   const action = button(analysis?.status === "working" ? "Analysing..." : "Analyse",
-    () => analyseResult(run.id, result.id), "primary");
+    () => analyseResult(run.id), "primary");
   action.disabled = Boolean(reason) || run.analysis?.status === "working";
-  action.title = reason || "Analyse this existing result folder using the dataanalysis agent; do not rerun the workload.";
-  target.replaceChildren(node("div", {class: "panel-title"},
-    node("h2", {}, "Executed result"), action),
-  node("label", {}, "Invocation", select),
-  result ? node("p", {class: "small"}, result.result_dir, " / ", result.tools.join(", "), " / Source: ", result.source) : null,
-  reason ? node("p", {class: "muted"}, reason) : null);
+  action.title = reason || "Analyse all recorded triggers using the dataanalysis agent; do not rerun the workload.";
+  const expectedTriggers = run.inputs.runs_per_trigger || 1;
+  const completedTriggers = results.filter(result => ["pass", "fail", "terminated", "skipped"].includes(result.status)
+    && result.iterations === run.inputs.iterations && result.completed_iterations === result.iterations).length;
+  const completed = results.length === expectedTriggers && completedTriggers === expectedTriggers;
+  const reportedIterations = results.reduce((total, result) => total + result.completed_iterations, 0);
+  const summary = node("section", {"aria-label": "Execution summary", class: "execution-summary"},
+    node("div", {class: "panel-title"}, node("div", {class: "inline"},
+      node("h2", {}, "Execution summary"), badge(completed ? "Completed" : executionIsRunning(run) ? "Running" : "Incomplete")), action),
+    node("div", {class: "result-stats"},
+      [["Triggers completed", `${completedTriggers}/${expectedTriggers}`],
+        ["Iterations reported", `${reportedIterations}/${expectedTriggers * run.inputs.iterations}`],
+        ["Triggers passed", `${results.filter(result => result.status === "pass").length}/${expectedTriggers}`]]
+        .map(([label, value]) => node("div", {class: "result-stat"},
+          node("span", {class: "muted"}, label), node("strong", {}, value)))));
+  const progress = renderExecutionProgress(run);
+  let firstIteration = 1;
+  const triggerRows = results.map((result, index) => {
+    const lastIteration = firstIteration + result.iterations - 1;
+    const iterations = firstIteration === lastIteration ? `it${firstIteration}` : `it${firstIteration}-it${lastIteration}`;
+    firstIteration = lastIteration + 1;
+    return [index + 1, result.plan_id, result.scenario_id,
+      `${result.completed_iterations}/${result.iterations}`, iterations, badge(result.status)];
+  });
+  target.replaceChildren(summary);
+  if (reason) target.append(node("p", {class: "muted"}, reason));
+  if (!completed && progress) target.append(progress);
+  if (results.length) target.append(node("details", {class: "result-details", "aria-label": "Plans and iterations"},
+    node("summary", {}, `Plans and iterations (${results.length} ${results.length === 1 ? "trigger" : "triggers"})`),
+    table(["Trigger", "Plan ID", "Scenario ID", "Completed", "Analysis iterations", "Status"], triggerRows)));
+  const reportingDetails = node("details", {class: "result-details"},
+    node("summary", {}, "Execution evidence and reporting details"));
+  if (completed && progress) reportingDetails.append(progress);
+  for (const issue of runIssues(run).filter(issue => ["execution", "results"].includes(issue.stage))) {
+    const message = node("p", {class: "fixture-banner", role: "status"},
+      `${issue.stage === "results" ? "Results reporting" : "Execution"} ${issue.status}: ${issue.message}`);
+    if (historicalIssue(run, issue)) {
+      reportingDetails.firstElementChild.textContent = "Execution evidence and earlier reporting issue";
+      reportingDetails.append(message);
+    } else target.append(message);
+  }
+  if (reportingDetails.childElementCount > 1) target.append(reportingDetails);
+  if (run.analysis && !analysisMatches) {
+    target.append(node("p", {class: "fixture-banner"},
+      "The saved analysis covers a different trigger selection. Analyse this run again to include all recorded triggers."));
+  }
   if (analysis) {
-    target.append(node("p", {class: analysis.status === "blocked" ? "fixture-banner" : "muted", role: "status"},
-      `${analysis.status}: ${analysis.message}`));
+    if (analysis.status === "pass" && analysis.report) {
+      target.append(node("div", {class: "analysis-state", role: "status"}, badge("Analysis ready")));
+    } else {
+      target.append(node("p", {class: analysis.status === "blocked" ? "fixture-banner" : "muted", role: "status"},
+        `${analysis.status === "working" ? "Analysis in progress" : analysis.status === "partial" ? "Analysis needs review" : "Analysis blocked"}: ${analysis.message}`));
+    }
     if (["needs_input", "awaiting_approval"].includes(run.status)) {
       target.append(button("Answer analysis question", () => selectRun(run.id)));
     }
     if (analysis.report) renderAnalysisReport(target, analysis, run.id);
   }
   if (!results.length) target.append(node("p", {class: "muted"},
-    "The execution agent must report the actual invocation identity and result folder before analysis. No newest-folder selection is performed."));
+    executionIsRunning(run) ? "Execution is still running. Completed invocations will appear here when reported."
+      : "The execution agent must report the actual invocation identity and result folder before analysis. No newest-folder selection is performed."));
 }
 
 function metricValue(value) {
@@ -479,44 +602,68 @@ function renderAnalysisReport(target, analysis, runId) {
   const report = analysis.report;
   const showPercentiles = report.counts.requested >= 5;
   target.append(node("p", {class: "small"},
-    `Workload: ${report.workloadStatus} / Analysis: ${report.status} / Iterations: ${report.counts.completed}/${report.counts.requested} / Passed: ${report.counts.passed}`));
+    `Report coverage: ${report.counts.completed}/${report.counts.requested} iterations analysed; ${report.counts.passed} passed.`));
   target.append(node("div", {class: "actions"}, (analysis.artifacts || []).map(a => node("a", {
     href: `/api/artifact?run_id=${encodeURIComponent(runId)}&id=${encodeURIComponent(a.id)}&download=1`,
     class: "analysis-download",
   }, a.path.split(/[\\/]/).at(-1)))));
-  const rows = report.majorMetrics.map(m => [
-    m.label, m.available ? m.name : "Not collected", m.available ? m.unit : "\u2014",
-    ...(showPercentiles ? [
-      ...["P50", "P70", "P90"].map(p => m.available ? metricValue(m[p]) : "Unavailable"),
-      m.available && m.CoV != null ? `${metricValue(m.CoV * 100)}%` : "Unavailable",
-      m.available ? `${m.validSamples}/${m.requestedSamples}` : "0",
-    ] : Array.from({length: report.counts.requested}, (_, index) =>
-      m.available ? metricValue(m.values[index]) : "Unavailable")),
-  ]);
-  target.append(node("h3", {}, "Major power and performance metrics"),
-    table(["Metric", "Source metric", "Unit", ...(showPercentiles
-      ? ["P50", "P70", "P90", "CoV", "Valid n/N"]
-      : Array.from({length: report.counts.requested}, (_, index) => `it${index + 1}`))], rows));
+  const metrics = (report.metrics || (report.charts.length ? report.charts : report.majorMetrics || []))
+    .filter(m => m.values?.some(value => Number.isFinite(value)));
+  const groups = [...new Set(["Power rails", "Power calculations", "Performance metrics", ...metrics.map(m => m.group)])];
+  const headers = ["Metric", ...Array.from({length: report.counts.requested}, (_, index) => `it${index + 1}`),
+    ...(showPercentiles ? ["P50", "P70", "P90", "CoV", "Valid n/N"] : [])];
+  for (const group of groups) {
+    const collected = metrics.filter(m => m.group === group);
+    if (!collected.length) continue;
+    const rows = collected.map(m => [
+      `${m.name} (${m.unit})`,
+      ...Array.from({length: report.counts.requested}, (_, index) =>
+        m.values[index] == null ? "" : metricValue(m.values[index])),
+      ...(showPercentiles ? [
+        ...["P50", "P70", "P90"].map(p => metricValue(m[p])),
+        m.CoV == null ? "Unavailable" : `${metricValue(m.CoV * 100)}%`,
+        `${m.validSamples}/${m.requestedSamples}`,
+      ] : []),
+    ]);
+    target.append(node("section", {"data-metric-group": group}, node("h3", {}, group), table(headers, rows)));
+  }
+  if (!metrics.length) target.append(node("p", {class: "muted"}, "No collected metric values in this report."));
   for (const issue of report.issues) target.append(node("p", {class: "fixture-banner"}, issue));
   if (!showPercentiles) {
     target.append(node("p", {class: "small"}, "Per-iteration values only. Percentile plots are shown for 5 or more iterations."));
     return;
   }
-  const majorNames = new Set(report.majorMetrics.filter(m => m.available).map(m => `${m.group}|${m.name}`));
-  const plots = node("div", {class: "percentile-grid"});
-  const others = node("details", {}, node("summary", {}, "All other measured metrics"));
-  const otherPlots = node("div", {class: "percentile-grid"});
-  for (const metric of report.charts) {
-    const card = node("article", {class: "percentile-card", "data-metric": metric.name},
-      node("h3", {}, metric.name), node("p", {class: "small"},
-        `${metric.group} / ${metric.unit} / n=${metric.validSamples}/${metric.requestedSamples}`));
-    card.append(percentilePlot(metric));
-    if (majorNames.has(`${metric.group}|${metric.name}`)) plots.append(card);
-    else otherPlots.append(card);
+  const percentileSection = node("section", {"aria-label": "Percentile plots"}, node("h3", {}, "Percentile plots"));
+  for (const group of groups) {
+    const plots = node("div", {class: "percentile-grid"});
+    for (const metric of report.charts.filter(m => m.group === group && m.values.some(value => Number.isFinite(value)))) {
+      const expand = button("", () => expandPercentilePlot(metric), "plot-expand");
+      expand.setAttribute("aria-label", `Enlarge ${metric.name} percentile plot`);
+      expand.title = "Open a larger plot";
+      expand.append(percentilePlot(metric), node("span", {class: "plot-expand-hint"}, "Click to enlarge"));
+      plots.append(node("article", {class: "percentile-card", "data-metric": metric.name},
+        node("h3", {}, metric.name), node("p", {class: "small"},
+          `${metric.unit} / n=${metric.validSamples}/${metric.requestedSamples}`), expand));
+    }
+    if (plots.childElementCount) percentileSection.append(node("div", {"data-plot-group": group},
+      node("h4", {}, group), plots));
   }
-  target.append(node("h3", {}, "Percentile plots"), plots);
-  target.append(node("p", {class: "small"}, "Raw observations are retained; red points are 1.5 x IQR outliers. P50, P70 and P90 use inclusive linear interpolation."));
-  if (otherPlots.childElementCount) { others.append(otherPlots); target.append(others); }
+  if (percentileSection.querySelector(".percentile-card")) {
+    percentileSection.append(node("p", {class: "small"}, "Raw observations are retained; red points are 1.5 x IQR outliers. P50, P70 and P90 use inclusive linear interpolation."));
+    target.append(percentileSection);
+  }
+}
+
+function expandPercentilePlot(metric) {
+  if ($("percentile-dialog")) return;
+  const dialog = node("dialog", {id: "percentile-dialog", class: "percentile-dialog",
+    "aria-label": `${metric.name} percentile plot`, onclose: () => dialog.remove()},
+  node("div", {class: "panel-title"}, node("h2", {}, metric.name),
+    button("Close", () => dialog.close())),
+  node("p", {class: "small"}, `${metric.unit} / n=${metric.validSamples}/${metric.requestedSamples}`),
+  percentilePlot(metric));
+  document.body.append(dialog);
+  dialog.showModal();
 }
 
 function percentilePlot(metric) {
@@ -563,7 +710,9 @@ function percentilePlot(metric) {
 function renderAttention(run, issues) {
   const section = $("issue-section");
   section.hidden = !issues.length;
-  const key = JSON.stringify([run.id, issues]);
+  const earlier = runIssues(run).filter(issue => historicalIssue(run, issue));
+  const endedSession = executionOutcome(run) && ["failed", "disconnected", "interrupted"].includes(run.status);
+  const key = JSON.stringify([run.id, issues, earlier, endedSession, run.status]);
   if (key === state.attentionKey) return;
   state.attentionKey = key;
   $("issues").replaceChildren(...issues.map(issue => {
@@ -578,6 +727,12 @@ function renderAttention(run, issues) {
     node("p", {class: "attention-message"}, message.slice(0, 4000)),
     issue.truncated || message.length > 4000 ? node("small", {}, "Message truncated; full report retained in diagnostics.") : null);
   }));
+  $("run-history").hidden = !earlier.length && !endedSession;
+  $("run-history-messages").replaceChildren(
+    ...(endedSession ? [node("p", {class: "muted"},
+      `The agent session is ${run.status}. This does not change the recorded workload outcome.`)] : []),
+    ...earlier.map(issue => node("p", {class: "small"},
+      node("strong", {}, "Earlier Results reporting issue: "), issue.message)));
 }
 
 function agentName(name) {
@@ -818,52 +973,6 @@ async function loadResults() {
   $("result-run").value = runId;
   state.resultRun = run;
   renderResultAnalysis($("result-analysis"), run);
-  if (run.demo) {
-    const metrics = await api("/api/metrics", {content: "Word launch,1240\nWord launch,1180\nSave document,340\n",
-      name: "FIXTURE METRICS - no DUT run"});
-    if (epoch !== state.resultsEpoch) return;
-    state.metrics = metrics;
-    renderMetrics();
-    $("metric-files").replaceChildren(node("p", {class: "fixture-banner"}, "Sample data only. No workload was executed."));
-    return;
-  }
-  const files = run.artifacts.filter(a => a.kind === "metrics");
-  $("metric-files").replaceChildren(...files.map(a => button(a.path.split(/[\\/]/).at(-1), () => loadMetricArtifact(runId, a.id))));
-  if (files.length) await loadMetricArtifact(runId, files[0].id, epoch);
-  else {
-    state.metrics = null; renderMetrics();
-    $("metric-source").textContent = "No correlated metrics file reported yet. Select a CSV manually, or wait for the execution agent to report the result.";
-  }
-}
-async function loadMetricArtifact(runId, artifactId, epoch = ++state.resultsEpoch) {
-  const metrics = await api("/api/metrics", {run_id: runId, artifact_id: artifactId});
-  if (epoch !== state.resultsEpoch) return;
-  state.metrics = metrics;
-  renderMetrics();
-}
-function renderMetrics() {
-  const data = state.metrics;
-  $("metric-chart").replaceChildren(); $("metrics-table").replaceChildren(); $("metrics-summary").replaceChildren(); $("metric-warnings").replaceChildren();
-  if (!data) return;
-  $("metric-source").textContent = `${data.source} / ${data.manual ? "Manually associated" : "Linked run artifact"} / Units: ms`;
-  $("metrics-summary").replaceChildren(...[
-    ["Valid metric rows", data.metrics.length], ["Unique names", new Set(data.metrics.map(m => m.metric)).size],
-    ["Skipped rows", data.warnings.length], ["Units", "ms"],
-  ].map(([label, count]) => node("div", {class: "stat"}, node("div", {class: "label"}, label), node("div", {class: "value"}, count))));
-  const filter = $("metric-search").value.toLowerCase();
-  const rows = data.metrics.filter(m => m.metric.toLowerCase().includes(filter));
-  const maximum = rows.reduce((maximum, m) => Math.max(maximum, m.duration), 1);
-  for (const m of rows.slice(0, 80)) {
-    const bar = node("div", {class: "bar"});
-    bar.style.width = `${Math.max(0.5, m.duration / maximum * 100)}%`;
-    $("metric-chart").append(node("div", {class: "chart-row"},
-      node("span", {class: "chart-name", title: m.metric}, `${m.metric} #${m.occurrence}`),
-      node("div", {class: "bar-track"}, bar), node("span", {class: "chart-value"}, m.duration.toLocaleString())));
-  }
-  if (rows.length > 80) $("metric-chart").append(node("small", {}, "Chart shows the first 80 matching rows; the table includes all rows."));
-  $("metrics-table").replaceChildren(table(["Source row", "Metric", "Occurrence", "Duration (ms)"], rows.map(m => [m.row, m.metric, m.occurrence, m.duration])));
-  $("metric-warnings").replaceChildren(...data.warnings.map(w => node("p", {class: "fixture-banner"}, w)));
-  if (!data.metrics.length) $("metric-warnings").prepend(node("p", {}, "No valid metrics. Missing or invalid values were not converted to zero."));
 }
 
 async function start() {
@@ -908,17 +1017,7 @@ async function start() {
     conditionalFields(); setView("new");
     notice("Inputs copied. Choose a new unused workload name and explicitly select the DUT before starting.");
   };
-  $("metrics-upload").onchange = () => safe(async () => {
-    const file = $("metrics-upload").files[0];
-    if (!file) return;
-    if (file.size > 8 * 1024 * 1024) throw new Error("CSV exceeds the 8 MiB preview limit");
-    const epoch = ++state.resultsEpoch;
-    const metrics = await api("/api/metrics", {content: await file.text(), name: file.name});
-    if (epoch !== state.resultsEpoch) return;
-    state.metrics = metrics;
-    renderMetrics();
-  });
-  $("metric-search").oninput = renderMetrics;
+  $("open-results").onclick = openRunResults;
   $("result-run").onchange = () => safe(loadResults);
   $("pop-results").onclick = () => window.open(`/#view=results&run=${encodeURIComponent($("result-run").value || state.run?.id || "")}`, "_blank", "noopener");
   conditionalFields();

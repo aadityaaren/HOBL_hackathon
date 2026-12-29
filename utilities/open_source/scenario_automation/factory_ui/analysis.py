@@ -1,8 +1,7 @@
-"""Validate run-scoped analysis reports and select the reference workbook metrics."""
+"""Validate run-scoped analysis reports and present collected measurements."""
 
 import importlib.util
 import json
-import re
 import sys
 from pathlib import Path
 
@@ -24,61 +23,12 @@ def load_helper():
     return sys.modules[name]
 
 
-POWER_METRICS = {
-    "SoC Power": ("soc power",),
-    "Memory Power": ("memory power",),
-    "Display Power": ("display power",),
-    "System Power": ("system power", "total power"),
-    "Battery Life": ("battery life", "battery life hrs", "battery_life"),
-}
-PERF_METRICS = {
-    "Office-Outlook-Boot v2": ("office outlook boot v2",),
-    "Office-Word-Boot v2": ("office word boot v2",),
-    "Office-XL-Boot v2": ("office xl boot v2",),
-    "Office-PPT-Boot v2": ("office ppt boot v2",),
-    "Edge Launch (First Launch)": ("edge launch first launch", "edge launch"),
-    "Edge Page Load": ("edge page load",),
-    "Start Launch P50": ("start launch p50",),
-    "Start Launch P70": ("start launch p70",),
-    "Start Launch P90": ("start launch p90",),
-    "File Explorer Launch": ("file explorer launch",),
-    "Snipping Tool Overlay Launch Performance": ("snipping tool overlay launch performance",),
-    "Type-to-Search P50": ("type to search p50",),
-    "Type-to-Search P70": ("type to search p70",),
-    "Type-to-Search P90": ("type to search p90",),
-    "Search Full Activation P50": ("search full activation p50",),
-    "Search Full Activation P70": ("search full activation p70",),
-    "Search Full Activation P90": ("search full activation p90",),
-    "Explorer Input Delay": ("explorer input delay",),
-    "Teams FPS": ("teams fps",),
-    "Teams Video Resolution Width": ("teams video resolution width",),
-    "Teams Video Resolution Height": ("teams video resolution height",),
-}
-
-
-def metric_name(value):
-    value = re.sub(r"\s*\[\d+\]$", "", value)
-    value = re.sub(r"^PT_\d+_", "", value, flags=re.I)
-    value = re.sub(r"_[0-9a-f]{6,}(?:-[0-9a-f-]+)?$", "", value, flags=re.I)
-    value = re.sub(r"^_TIP_\s*", "", value, flags=re.I)
-    value = re.sub(r"\s*\((W|ms|hrs|fps|px)\)$", "", value, flags=re.I)
-    return re.sub(r"[^a-z0-9]+", " ", value.casefold()).strip()
-
-
 def present_report(report):
     helper = load_helper()
-    major, used = [], set()
-    for group, targets in (("Power calculations", POWER_METRICS), ("Performance metrics", PERF_METRICS)):
-        for label, aliases in targets.items():
-            matches = [(index, metric) for index, metric in enumerate(report["metrics"])
-                       if metric["group"] == group and metric_name(metric["name"]) in aliases]
-            if not matches:
-                major.append({"label": label, "group": group, "available": False})
-            for index, metric in matches:
-                used.add(index)
-                major.append(dict(metric, label=label, available=True))
+    metrics = [metric for metric in report["metrics"]
+               if any(value is not None for value in metric["values"])]
     charts = []
-    for metric in report["metrics"] if report["counts"]["requested"] >= 5 else []:
+    for metric in metrics if report["counts"]["requested"] >= 5 else []:
         values = [value for value in metric["values"] if value is not None]
         chart = dict(metric, curve=[], observations=[])
         if values:
@@ -94,8 +44,7 @@ def present_report(report):
     return {
         "status": report["status"], "workloadStatus": report["workloadStatus"],
         "counts": report["counts"], "tools": report["tools"], "issues": report["issues"],
-        "majorMetrics": major, "charts": charts,
-        "otherMetricCount": len(report["metrics"]) - len(used),
+        "metrics": metrics, "charts": charts,
     }
 
 
@@ -105,29 +54,46 @@ def read_report(path, result, safe_file):
     helper = load_helper()
     helper.validate_result(report)
     context = report["context"]
+    results = result if isinstance(result, list) else [result]
+    if not results:
+        raise ValueError(" ERROR - No executed results were selected for analysis.")
+    first = results[0]
     expected = {
-        "workload": result["workload"], "profile": result["profile"],
-        "planId": result["plan_id"], "scenarioId": result["scenario_id"],
-        "iterations": result["iterations"],
+        "workload": first["workload"], "profile": first["profile"],
+        "planId": first["plan_id"], "scenarioId": first["scenario_id"],
+        "iterations": sum(item["iterations"] for item in results),
     }
     if report["kind"] != "analysis" or report["status"] not in {"pass", "partial"}:
-        raise ValueError(" ERROR - A completed single-invocation analysis manifest is required.")
+        raise ValueError(" ERROR - A completed analysis manifest is required.")
     if any(context.get(key) != value for key, value in expected.items()):
         raise ValueError(" ERROR - Analysis identity does not match the selected executed result.")
-    root = Path(result["result_dir"]).resolve()
+    identities = [{key: item[key] for key in
+                   ("result_dir", "workload", "profile", "plan_id", "scenario_id", "iterations")}
+                  for item in results]
+    if len(results) > 1 and context.get("invocations") != identities:
+        raise ValueError(" ERROR - Analysis trigger identities do not match the selected factory run.")
+    if len(results) == 1 and context.get("invocations") not in (None, identities):
+        raise ValueError(" ERROR - Analysis trigger identities do not match the selected factory run.")
+    roots = [Path(item["result_dir"]).resolve() for item in results]
+    root = roots[0]
     if path.parent != root or Path(report["manifest"]).resolve() != path:
         raise ValueError(" ERROR - Analysis must be stored in the selected result folder.")
-    runs = helper.discover_runs(root, result["workload"], result["plan_id"],
-                                result["scenario_id"], result["iterations"])
+    runs = []
+    for item, directory in zip(results, roots):
+        runs.extend(helper.discover_runs(directory, item["workload"], item["plan_id"],
+                                         item["scenario_id"], item["iterations"]))
+    if len({run.directory.resolve() for run in runs}) != len(runs):
+        raise ValueError(" ERROR - Iteration folders overlap between triggers.")
     expected_counts = {
-        "requested": result["iterations"], "completed": len(runs),
+        "requested": expected["iterations"], "completed": len(runs),
         **{key: sum(run.status == status for run in runs)
            for key, status in (("passed", "PASS"), ("failed", "FAIL"),
                                ("terminated", "TERMINATED"), ("skipped", "SKIPPED"))},
     }
     if report["counts"] != expected_counts:
         raise ValueError(" ERROR - Report iteration outcomes differ from the selected invocation.")
-    if not report["tools"] or not set(report["tools"]).issubset(result["tools"]):
+    if not report["tools"] or not set(report["tools"]).issubset(
+            {tool for item in results for tool in item["tools"]}):
         raise ValueError(" ERROR - Analysis tool evidence differs from the selected invocation.")
     for run in runs:
         for name in ("hobl.log", "run_info.csv", f".{run.status}"):
@@ -139,7 +105,8 @@ def read_report(path, result, safe_file):
             raise ValueError(" ERROR - Report artifacts must remain in the selected result folder.")
     for name in context["sources"]:
         source = Path(name).resolve()
-        if source != Path(context["powerCalculationScript"]).resolve() and root not in source.parents:
+        if source != Path(context["powerCalculationScript"]).resolve() and not any(
+                directory in source.parents for directory in roots):
             raise ValueError(" ERROR - Analysis source is outside the selected invocation result folder.")
     helper.verify_hashes(context["sources"])
     helper.verify_hashes(report["outputHashes"])
