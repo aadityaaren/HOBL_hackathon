@@ -102,7 +102,7 @@ def validate_artifact_root(root):
     return path
 
 
-def validate_inputs(data, repo, check_profile=True):
+def validate_inputs(data, repo, check_profile=True, allow_existing=False):
     if not isinstance(data, dict):
         raise ValueError("Inputs must be an object")
     allowed = {
@@ -129,9 +129,9 @@ def validate_inputs(data, repo, check_profile=True):
         "default_params", "__init__",
     } or "macos" in name or re.fullmatch(r"con|prn|aux|nul|com[1-9]|lpt[1-9]", name):
         raise ValueError("Choose a lowercase workload identifier, not a reserved name")
-    if any((repo / "scenarios").rglob(name + ".py")):
+    if not allow_existing and any((repo / "scenarios").rglob(name + ".py")):
         raise ValueError("That scenario name already exists; choose an unused name")
-    if (repo / "utilities/open_source/scenario_automation/specs" / (name + ".csv")).exists():
+    if not allow_existing and (repo / "utilities/open_source/scenario_automation/specs" / (name + ".csv")).exists():
         raise ValueError("That spec already exists; choose an unused name")
     if result.get("platform") != "Windows":
         raise ValueError("The end-to-end factory currently supports Windows only")

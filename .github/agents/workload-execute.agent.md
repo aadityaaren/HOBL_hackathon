@@ -59,6 +59,15 @@ one new invocation using its settings, not automatic retries. Editing this agent
 does not authorize execution. Canonical registration does not support a separate
 triggerless submission task; report that limitation rather than invent recurrence.
 
+The Factory UI's **Reuse scenario** request selects a previously generated and
+executed scenario and supplies freshly reviewed execution settings. Execute it
+directly without specgen, workloadgen or specification review; do not rewrite
+its CSV or scenario files. Use the supplied isolated testplan/task names and
+create a fresh execution config unless an explicit advanced override is provided.
+Report only this new run's invocation identities/results through the attached
+factory-ui bridge; never copy earlier PlanIDs, ScenarioIDs or completed reports.
+This is a new execution authorization, not permission to change earlier schedules.
+
 ## 2. Scope and required access
 
 Do not check DUT application processes/windows, open files, document locks,

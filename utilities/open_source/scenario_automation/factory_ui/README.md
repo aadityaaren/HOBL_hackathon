@@ -49,6 +49,21 @@ bootstraps an HttpOnly, SameSite session cookie. The host binds only to
    repeated clicks are suppressed, and an explicit retry of unchanged inputs
    reuses the same start token. There is no automatic retry after an uncertain
    acknowledgment. Advanced settings retain the existing orchestrator contract.
+   To execute an existing scenario again, choose **Reuse scenario** from the
+   navigation, run history page, or a completed run. Select a scenario previously
+   generated and executed through this UI, review its prefilled profile, mode,
+   measurements and counts, then click **Start execution**. This starts
+   `workload-execute` directly: no specgen, workloadgen, CSV rewrite or scenario
+   regeneration. The same scenario can be selected repeatedly.
+   Each execution has a separate run, fresh invocation identities and its own
+   results/analysis. Default testplan/task names are unique; old config paths
+   are not automatically copied. Explicit advanced overrides remain available.
+   A completed source run's idle agent session is closed before reuse; active
+   turns, pending questions and in-progress analysis are never interrupted.
+   The host verifies the original approved spec and all four registered scenario
+   files at review/start and pins them for execution handoff. Missing or changed
+   files block reuse explicitly rather than regenerating them. Scenarios not
+   previously generated and executed by this UI, and demos, are not offered.
 3. **Live workspace:** follow the compact pipeline and reported active agents
    and models. Pending clarification and permission questions appear when
    needed; there is no log stream, inspector, technical tab set or general chat

@@ -8,6 +8,7 @@ const state = {
   timingEvents: [], historyComplete: false, pipelineKey: "", pipelineFocus: "",
   attentionKey: "",
   analysisKeys: new Map(), analysisSubmitting: new Set(), resultRun: null,
+  reuseMode: false, reusableScenarios: [], reuseEpoch: 0,
 };
 const STAGES = [["inputs", "Inputs"], ["specification", "Specification"], ["generation", "Generation"], ["execution", "Execution"], ["results", "Results"]];
 const FACTORY_AGENTS = ["workload-orchestrator", "specgen", "workloadgen", "workload-execute", "dataanalysis"];
@@ -72,7 +73,7 @@ function statusTone(value) {
   const status = String(value || "").toLowerCase().replaceAll("_", " ");
   if (["failed", "fail", "terminated", "disconnected", "interrupted", "error"].includes(status)) return "error";
   if (["needs input", "awaiting approval", "blocked", "waiting for user", "waiting for you", "changes requested", "approval required"].includes(status)) return "waiting";
-  if (["finished", "pass", "approved", "completed", "analysis ready"].includes(status)) return "success";
+  if (["finished", "pass", "approved", "completed", "analysis ready", "reused"].includes(status)) return "success";
   if (["running", "active", "working", "starting", "queued", "connected", "ready", "waiting for child", "checking"].includes(status)) return "active";
   return "neutral";
 }
@@ -176,6 +177,7 @@ function renderPipeline() {
   const pending = state.requests.some(q => q.status === "pending");
   const labels = STAGES.map(([id]) => {
     const s = timing[id];
+    if (r.reuse && ["specification", "generation"].includes(id)) return "reused";
     const issue = issueStatus(currentRunIssues(r).filter(issue => issue.stage === id));
     if (issue) return issue;
     const outcome = executionOutcome(r), analysis = matchingAnalysis(r);
@@ -222,7 +224,8 @@ function renderPipeline() {
     const s = timing[id], available = state.historyComplete && s.visited && !s.partial;
     const elapsed = document.querySelector(`[data-stage-time="${id}"]`);
     const wait = document.querySelector(`[data-stage-wait="${id}"]`);
-    elapsed.textContent = !state.historyComplete ? "Loading timing..." : available ? `Elapsed ${duration(s.elapsed)}` : s.visited || id === r.stage ? "Timing unavailable" : "\u2014";
+    elapsed.textContent = r.reuse && ["specification", "generation"].includes(id) ? "Existing scenario"
+      : !state.historyComplete ? "Loading timing..." : available ? `Elapsed ${duration(s.elapsed)}` : s.visited || id === r.stage ? "Timing unavailable" : "\u2014";
     elapsed.title = "Wall-clock stage time excluding explicit questions and approval waits; not model compute time.";
     wait.textContent = available && (s.waiting > 0 || (id === r.stage && pending)) ? `Waiting for you ${duration(s.waiting)}` : "";
     wait.hidden = !wait.textContent;
@@ -285,7 +288,11 @@ function setView(view) {
   state.view = view;
   document.querySelectorAll(".view").forEach(v => { v.hidden = v.id !== `view-${view}`; });
   document.querySelectorAll("[data-view]").forEach(b => b.classList.toggle("active", b.dataset.view === view));
-  $("breadcrumb").textContent = {runs: "Runs", new: "New run", workspace: "Run workspace", results: "Results analysis", settings: "Environment"}[view];
+  const reusing = view === "new" && state.reuseMode;
+  $("reuse-scenario-nav").classList.toggle("active", reusing);
+  if (reusing) document.querySelectorAll('[data-view="new"]').forEach(b => b.classList.remove("active"));
+  $("breadcrumb").textContent = reusing ? "Reuse scenario"
+    : {runs: "Runs", new: "New run", workspace: "Run workspace", results: "Results analysis", settings: "Environment"}[view];
   if (view === "results") safe(loadResults);
   if (view === "workspace") renderPipeline();
 }
@@ -392,6 +399,8 @@ function renderWorkspace() {
   $("run-label").textContent = r.demo ? "DEMO RUN" : "FACTORY RUN";
   $("run-subtitle").textContent = `${r.inputs.profile} / ${r.inputs.run_type} / ${r.inputs.execution_mode}`;
   $("run-status").replaceChildren(badge(runStatus(r)));
+  $("reuse-scenario-run").hidden = r.demo || !r.results.length
+    || (r.stage_status?.generation !== "finished" && !r.reuse);
   $("stop").hidden = r.demo || ["interrupted", "disconnected", "failed"].includes(r.status);
   renderPipeline();
   renderAttention(r, issues);
@@ -914,9 +923,91 @@ function collectInputs() {
   for (const key of ["parameter_overrides", "artifact_roots"]) data[key] = (data[key] || "").split("\n").map(v => v.trim()).filter(Boolean);
   return data;
 }
+function scenarioMode(reuse) {
+  state.reuseMode = reuse;
+  state.reuseEpoch++;
+  state.inputEpoch++;
+  state.startRequest = null;
+  $("reuse-scenario-fields").hidden = !reuse;
+  $("workload-fields").hidden = reuse;
+  $("creation-help").hidden = reuse;
+  $("reuse-help").hidden = !reuse;
+  $("reuse-scenario").required = reuse;
+  $("profile-selection-help").textContent = reuse
+    ? "The previous DUT profile is prefilled. Review or change it before execution."
+    : "No DUT is selected automatically.";
+  for (const key of ["workload_name", "workload_definition", "scenario_author"]) {
+    $("run-form").elements[key].required = !reuse;
+    $("run-form").elements[key].readOnly = reuse;
+  }
+  $("new-run-label").textContent = reuse ? "REUSE SCENARIO" : "NEW RUN";
+  $("new-run-title").textContent = reuse ? "Run it again. Keep the scenario." : "Define the work. Follow every step.";
+  $("new-run-description").textContent = reuse
+    ? "Choose a scenario previously built and executed through this UI. Only execution and results run again."
+    : "Start your factory. Questions and spec approval stay here.";
+  $("start-factory").textContent = reuse ? "Start execution" : "Start AI Factory";
+}
+async function openReuseScenario(sourceId = "") {
+  if (state.starting) return;
+  scenarioMode(true);
+  const epoch = state.reuseEpoch;
+  $("run-form").reset();
+  $("start-factory").disabled = true;
+  $("reuse-scenario").replaceChildren(node("option", {value: ""}, "Loading scenarios..."));
+  setView("new");
+  const scenarios = await api("/api/scenarios");
+  if (!state.reuseMode || epoch !== state.reuseEpoch) return;
+  state.reusableScenarios = scenarios;
+  $("reuse-scenario").replaceChildren(node("option", {value: ""}, "Select a previously executed scenario"),
+    ...scenarios.map(item => node("option", {value: item.run_id, disabled: Boolean(item.unavailable_reason)},
+      `${item.name}${item.unavailable_reason ? " (unavailable)" : ""}`)));
+  $("reuse-scenario-help").textContent = !scenarios.length
+    ? "No scenarios have been generated and executed through this UI yet."
+    : scenarios.every(item => item.unavailable_reason)
+      ? "No reusable scenario is available: " + scenarios.map(item => `${item.name}: ${item.unavailable_reason}`).join("; ")
+      : "Review the prefilled execution settings. The existing scenario is not regenerated.";
+  if (scenarios.some(item => !item.unavailable_reason)) {
+    const unavailable = scenarios.filter(item => item.unavailable_reason);
+    if (unavailable.length) $("reuse-scenario-help").textContent += " Unavailable: "
+      + unavailable.map(item => `${item.name}: ${item.unavailable_reason}`).join("; ");
+  }
+  if (sourceId) {
+    const source = scenarios.find(item => item.run_id === sourceId)
+      || scenarios.find(item => item.name === state.run?.inputs.workload_name);
+    if (!source || source.unavailable_reason) throw new Error(source?.unavailable_reason || "That scenario is not available for reuse.");
+    $("reuse-scenario").value = source.run_id;
+    await selectReuseScenario();
+  }
+}
+async function selectReuseScenario() {
+  const sourceId = $("reuse-scenario").value;
+  const source = state.reusableScenarios.find(item => item.run_id === sourceId);
+  const epoch = ++state.reuseEpoch;
+  state.inputEpoch++;
+  state.startRequest = null;
+  $("start-factory").disabled = true;
+  if (!source || source.unavailable_reason) return;
+  const form = $("run-form");
+  form.reset();
+  $("reuse-scenario").value = sourceId;
+  for (const [key, value] of Object.entries(source.inputs)) {
+    if (!form.elements[key] || key === "profile") continue;
+    if (key === "email_enabled") form.elements[key].checked = value;
+    else form.elements[key].value = Array.isArray(value) ? value.join("\n") : value;
+  }
+  for (const key of ["testplan_name", "config_path", "task_name"]) form.elements[key].value = "";
+  conditionalFields();
+  const current = () => state.reuseMode && epoch === state.reuseEpoch && $("reuse-scenario").value === sourceId;
+  await loadProfiles(source.inputs.profile, current);
+  if (current()) {
+    $("start-factory").disabled = false;
+  }
+}
 async function startFactory() {
   if (state.starting) return;
-  const inputs = collectInputs(), snapshot = JSON.stringify(inputs);
+  const inputs = collectInputs(), sourceId = state.reuseMode ? $("reuse-scenario").value : null;
+  if (state.reuseMode && !sourceId) throw new Error("Select an existing scenario before starting execution.");
+  const snapshot = JSON.stringify({inputs, sourceId});
   const epoch = state.inputEpoch;
   state.starting = true;
   $("run-fields").disabled = true;
@@ -924,7 +1015,8 @@ async function startFactory() {
   $("start-factory").textContent = "Starting...";
   try {
     if (state.startRequest?.snapshot !== snapshot) {
-      const review = await api("/api/review", inputs);
+      const review = sourceId ? await api("/api/reuse-review", {source_run_id: sourceId, inputs})
+        : await api("/api/review", inputs);
       state.startRequest = {snapshot, review_id: review.review_id};
     }
     if (epoch !== state.inputEpoch) {
@@ -947,13 +1039,16 @@ async function startFactory() {
     state.starting = false;
     $("run-fields").disabled = false;
     $("run-form").removeAttribute("aria-busy");
-    $("start-factory").textContent = "Start AI Factory";
+    $("start-factory").textContent = state.reuseMode ? "Start execution" : "Start AI Factory";
   }
 }
-async function loadProfiles() {
+async function loadProfiles(selected = "", current = () => true) {
   const data = await api("/api/profiles", {directory: $("profiles-dir").value});
+  if (!current()) return;
   $("profiles").replaceChildren(node("option", {value: ""}, "Select a DUT profile"),
     ...data.profiles.map(p => node("option", {value: p}, p)));
+  if (selected && data.profiles.includes(selected)) $("profiles").value = selected;
+  else if (selected) notice("The previous DUT profile is no longer available. Select a verified profile before starting.");
   if (!data.profiles.length) notice("No .ini profiles found in this directory.");
 }
 
@@ -985,7 +1080,19 @@ async function start() {
   }
   const theme = localStorage.getItem("factoryTheme") || "dark";
   applyTheme(theme);
-  document.querySelectorAll("[data-view]").forEach(b => b.addEventListener("click", () => setView(b.dataset.view)));
+  document.querySelectorAll("[data-view]").forEach(b => b.addEventListener("click", () => {
+    if (state.starting && b.dataset.view === "new") return;
+    if (b.dataset.view === "new" && state.reuseMode) {
+      $("run-form").reset();
+      scenarioMode(false);
+      $("start-factory").disabled = false;
+      conditionalFields();
+    }
+    setView(b.dataset.view);
+  }));
+  for (const id of ["reuse-scenario-nav", "reuse-scenario-open"]) $(id).onclick = () => safe(() => openReuseScenario());
+  $("reuse-scenario-run").onclick = () => safe(() => openReuseScenario(state.run.id));
+  $("reuse-scenario").onchange = () => safe(selectReuseScenario);
   $("theme").onclick = () => {
     const value = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
     applyTheme(value); localStorage.setItem("factoryTheme", value);
@@ -1003,6 +1110,9 @@ async function start() {
     const result = await api("/api/stop", {run_id: state.run.id}); notice(result.message); await updateRun();
   });
   $("reuse").onclick = () => {
+    if (state.starting) return;
+    scenarioMode(false);
+    $("start-factory").disabled = false;
     const form = $("run-form");
     form.reset();
     for (const [key, value] of Object.entries(state.run.inputs)) {

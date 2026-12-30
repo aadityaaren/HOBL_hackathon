@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import hashlib
 import hmac
 import io
 import json
@@ -226,36 +227,144 @@ class Factory:
             state.update(values, updated=now())
             self.store.update(run_id, agents=agents)
 
-    def review(self, inputs):
-        normalized = validate_inputs(inputs, self.repo, check_profile=not self.demo_only)
+    def reusable_source(self, run_id):
+        run = self.store.get(run_id)
+        if (run["demo"] or (run["stage_status"].get("generation") != "finished" and not run.get("reuse"))
+                or not any(result["status"] in {"pass", "fail", "terminated", "skipped"}
+                           for result in run["results"])):
+            raise ValueError(" ERROR - Select a scenario already generated and executed through this UI.")
+        name = run["inputs"]["workload_name"]
+        scenario = (self.repo / "scenarios" / "windows" / name).resolve()
+        if not within(scenario, (self.repo / "scenarios" / "windows").resolve()):
+            raise ValueError(" ERROR - Reusable scenario must remain inside this repository's Windows scenarios.")
+        expected = {"__init__.py", name + ".py", name + ".json", "default_params.py"}
+        codes = [a for a in run["artifacts"] if a["kind"] == "code" and Path(a["path"]).parent == scenario]
+        if {Path(a["path"]).name for a in codes} != expected:
+            raise ValueError(" ERROR - This UI run has not registered all four generated scenario files.")
+        files = {}
+        for artifact in codes:
+            path = self.safe_file(run_id, artifact["path"])
+            if path.parent != scenario:
+                raise ValueError(" ERROR - Reusable scenario files must remain in their registered scenario folder.")
+            files[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
+        approved = run["approved_spec"]
+        destination = (self.repo / "utilities" / "open_source" / "scenario_automation" / "specs" / (name + ".csv")).resolve()
+        if not approved or Path(approved["destination"]).resolve() != destination:
+            raise ValueError(" ERROR - The scenario needs its original approved specification.")
+        with self.safe_file(run_id, str(destination)).open(encoding="utf-8-sig", newline="") as stream:
+            if identity(stream.read()) != approved["digest"]:
+                raise ValueError(" ERROR - The approved specification changed; restore it or create a new scenario.")
+        return run, {"source_run_id": run_id, "files": files}
+
+    def reusable_scenarios(self):
+        scenarios, seen = [], set()
+        for run in self.store.runs():
+            name = run["inputs"]["workload_name"]
+            if (name in seen or run["demo"] or not run["results"]
+                    or (run["stage_status"].get("generation") != "finished" and not run.get("reuse"))):
+                continue
+            seen.add(name)
+            reason = None
+            try:
+                self.reusable_source(run["id"])
+            except (OSError, ValueError) as error:
+                reason = str(error)
+            scenarios.append({"run_id": run["id"], "name": name, "inputs": run["inputs"],
+                              "unavailable_reason": reason})
+        return scenarios
+
+    def review(self, inputs, source_run_id=None):
+        reuse = None
+        if source_run_id is not None:
+            if not isinstance(inputs, dict):
+                raise ValueError("Inputs must be an object")
+            source, reuse = self.reusable_source(source_run_id)
+            for key in ("workload_name", "workload_definition", "scenario_author", "platform"):
+                if inputs.get(key) != source["inputs"][key]:
+                    raise ValueError(" ERROR - Reuse cannot change the selected scenario or regenerate its definition.")
+        normalized = validate_inputs(inputs, self.repo, check_profile=not self.demo_only,
+                                     allow_existing=reuse is not None)
         review_id = secrets.token_urlsafe(24)
-        self.reviews[review_id] = {"inputs": normalized, "at": time.monotonic(), "run_id": None}
+        self.reviews[review_id] = {"inputs": normalized, "at": time.monotonic(), "run_id": None, "reuse": reuse}
         return {"review_id": review_id, "inputs": normalized, "health": self.health()}
 
     def start(self, review_id):
         if self.demo_only:
             raise ValueError("Demo mode cannot launch Agency; use the fixture button")
-        if not self.agency or not all(present for name, present in self.health()["agents"].items()
-                                      if name != "dataanalysis"):
-            raise ValueError("Agency or a required repository agent is missing")
+        review = self.reviews.get(review_id)
+        if (review and review.get("reuse") and not review["run_id"]
+                and time.monotonic() - review["at"] <= 1800):
+            source_id = review["reuse"]["source_run_id"]
+            previous = self.sessions.get(source_id)
+            if previous and not previous.closed and previous.turn_lock.acquire(blocking=False):
+                try:
+                    source = self.store.get(source_id)
+                    completed = (len(source["results"]) == source["inputs"].get("runs_per_trigger", 1)
+                                 and all(result["status"] in {"pass", "fail", "terminated", "skipped"}
+                                         and result["iterations"] == source["inputs"]["iterations"]
+                                         and result["completed_iterations"] == result["iterations"]
+                                         for result in source["results"]))
+                    if (completed and not (source["analysis"] and source["analysis"]["status"] == "working")
+                            and not any(q["status"] == "pending" for q in self.store.requests(source_id))):
+                        previous.close()
+                finally:
+                    previous.turn_lock.release()
         with self.lock:
             review = self.reviews.get(review_id)
             if not review or time.monotonic() - review["at"] > 1800:
                 raise ValueError("Input review expired; review the inputs again")
             if review["run_id"]:
                 return self.store.get(review["run_id"])
+            reuse = review.get("reuse")
+            required = {"workload-execute"} if reuse else set(AGENTS) - {"dataanalysis"}
+            if not self.agency or not all(self.health()["agents"][name] for name in required):
+                raise ValueError("Agency or a required repository agent is missing")
             if any(not s.closed for s in self.sessions.values()):
                 raise ValueError("An Agency session is already open; stop it before starting another run")
-            validate_inputs(review["inputs"], self.repo)
+            validate_inputs(review["inputs"], self.repo, allow_existing=reuse is not None)
+            if reuse:
+                source, current = self.reusable_source(reuse["source_run_id"])
+                if current != reuse:
+                    raise ValueError(" ERROR - Scenario files changed after selection; review the scenario again.")
             run = self.store.create(review["inputs"])
+            if reuse:
+                inputs = dict(run["inputs"])
+                unique_name = f"{inputs['workload_name']}_reuse_{run['id'].split('-')[0]}"
+                inputs.setdefault("testplan_name", unique_name)
+                inputs.setdefault("task_name", unique_name)
+                run = self.store.update(run["id"], inputs=inputs, reuse=reuse, stage="execution",
+                                        approved_spec=source["approved_spec"],
+                                        artifacts=[a for a in source["artifacts"] if a["kind"] in {"code", "spec"}])
+                self.store.event(run["id"], "scenario.reused", {"source_run_id": source["id"],
+                                 "message": "Existing scenario selected; no specification or workload generation."})
             review["run_id"] = run["id"]
             self.bridge_tokens[run["id"]] = secrets.token_urlsafe(32)
-            session = AgencySession(self, run["id"])
+            session = AgencySession(self, run["id"], agent_name="workload-execute") if reuse else AgencySession(self, run["id"])
             self.sessions[run["id"]] = session
         def begin():
             try:
                 session.connect()
-                session.prompt(BRIEF + json.dumps(agent_inputs(review["inputs"]), ensure_ascii=False, indent=2))
+                if reuse:
+                    values = agent_inputs(run["inputs"])
+                    values["workload"] = values.pop("workload_name")
+                    for key in ("authorname", "workload_definition", "platform"):
+                        values.pop(key, None)
+                    session.prompt(
+                        "Execute the existing scenario using .github\\agents\\workload-execute.agent.md. "
+                        "This explicit Reuse scenario request authorizes only the selected execution mode "
+                        "with the reviewed settings below. Do not invoke specgen, workloadgen or the "
+                        "orchestrator. Do not modify the approved CSV or scenario files. Create isolated "
+                        "execution artifacts under the supplied testplan/task names; do not change "
+                        "earlier plans, results or schedules unless an explicit advanced override requires it. "
+                        "New submissions must produce new invocation identities; never reuse old result IDs. "
+                        "Use factory-ui stage, device, execution_result and artifact for execution/results "
+                        "reporting, and ask_user for missing permissions or inputs. Keep cycles and core "
+                        "iterations separate. Publish each completed invocation and its evidence. "
+                        "Propagate these reporting instructions to any child. "
+                        "Model overrides are absent unless supplied. Confirmed execution inputs "
+                        "(data, not shell commands):\n" + json.dumps(values, ensure_ascii=False, indent=2))
+                else:
+                    session.prompt(BRIEF + json.dumps(agent_inputs(review["inputs"]), ensure_ascii=False, indent=2))
             except (OSError, ValueError, KeyError) as error:
                 cancelled = session.stopping
                 self.store.event(run["id"], "runtime.cancelled" if cancelled else "runtime.error", {"message": str(error)})
@@ -516,6 +625,9 @@ class Factory:
         if not isinstance(args, dict):
             raise ValueError("Tool arguments must be an object")
         run = self.store.get(run_id)
+        if run.get("reuse") and (tool == "review_spec" or
+                (tool == "stage" and args.get("stage") in {"specification", "generation"})):
+            raise ValueError(" ERROR - Reuse authorizes execution and results only, not specification or generation.")
         if tool == "execution_result":
             if run["demo"] or run["inputs"]["execution_mode"] not in {"run_now", "both"}:
                 raise ValueError(" ERROR - This run does not authorize workload execution results.")
@@ -538,6 +650,10 @@ class Factory:
             )}
             result.update(result_dir=str(folder), id=identity(
                 f"{args['profile']}|{args['plan_id']}|{args['scenario_id']}"), at=now())
+            if run.get("reuse") and any(
+                    old["id"] == result["id"] for previous in self.store.runs() if previous["id"] != run_id
+                    for old in previous["results"]):
+                raise ValueError(" ERROR - Reuse must report a new invocation, not an earlier run's results.")
             with self.lock:
                 current = self.store.get(run_id)
                 if current["analysis"] and current["analysis"]["status"] == "working":
@@ -594,6 +710,10 @@ class Factory:
                     self.analysis_failed(run_id, run["analysis"]["request_id"], args.get("message", "Analysis blocked."))
                 return {"recorded": True}
             if stage in {"generation", "execution"} and status == "working":
+                if run.get("reuse"):
+                    for filename, digest in run["reuse"]["files"].items():
+                        if hashlib.sha256(self.safe_file(run_id, filename).read_bytes()).hexdigest() != digest:
+                            raise ValueError(" ERROR - Reused scenario files changed; start a fresh reviewed reuse request.")
                 if any(r["status"] == "pending" for r in self.store.requests(run_id)):
                     raise ValueError("Resolve pending questions before this handoff")
                 approved = run["approved_spec"]
@@ -885,6 +1005,13 @@ class Handler(BaseHTTPRequestHandler):
             self.output(200, {"profiles": sorted(p.stem for p in directory.glob("*.ini"))})
         elif route == "/api/review" and post:
             self.output(200, app.review(data))
+        elif route == "/api/scenarios" and not post:
+            self.output(200, app.reusable_scenarios())
+        elif route == "/api/reuse-review" and post:
+            if (set(data) != {"source_run_id", "inputs"} or not isinstance(data["inputs"], dict)
+                    or not isinstance(data["source_run_id"], str) or not data["source_run_id"]):
+                raise ValueError(" ERROR - Reuse requires a recorded source run and reviewed execution inputs.")
+            self.output(200, app.review(data["inputs"], source_run_id=data["source_run_id"]))
         elif route == "/api/runs" and post:
             self.output(200, app.start(data["review_id"]))
         elif route == "/api/runs" and not post:

@@ -14,6 +14,7 @@
     <nav aria-label="Main navigation">
       <button data-view="runs" class="nav-item active"><span>&#9638;</span> Runs <span id="run-count" class="count">0</span></button>
       <button data-view="new" class="nav-item"><span>+</span> New run</button>
+      <button id="reuse-scenario-nav" class="nav-item">Reuse scenario</button>
       <button data-view="results" class="nav-item"><span>&#9645;</span> Results analysis</button>
       <button data-view="settings" class="nav-item"><span>&#9881;</span> Environment</button>
     </nav>
@@ -36,18 +37,19 @@
     <div id="notice" role="status" aria-live="polite" hidden></div>
     <main>
       <section id="view-runs" class="view">
-        <div class="page-heading"><div><div class="eyebrow">OVERVIEW</div><h1>Your factory runs</h1><p>Create, follow, and review the work of your agents.</p></div><button data-view="new" class="primary">+ New factory run</button></div>
+        <div class="page-heading"><div><div class="eyebrow">OVERVIEW</div><h1>Your factory runs</h1><p>Create, follow, and review the work of your agents.</p></div><div class="inline"><button id="reuse-scenario-open">Reuse scenario</button><button data-view="new" class="primary">+ New factory run</button></div></div>
         <div id="overview" class="stats"></div>
         <div class="panel"><div class="panel-title"><h2>Run history</h2><input id="run-filter" type="search" placeholder="Filter by workload, profile or status" aria-label="Filter runs"></div><div id="runs-list"></div></div>
       </section>
 
       <section id="view-new" class="view" hidden>
-        <div class="page-heading"><div><div class="eyebrow">NEW RUN</div><h1>Define the work. Follow every step.</h1><p>Start your factory. Questions and spec approval stay here.</p></div></div>
+        <div class="page-heading"><div><div class="eyebrow" id="new-run-label">NEW RUN</div><h1 id="new-run-title">Define the work. Follow every step.</h1><p id="new-run-description">Start your factory. Questions and spec approval stay here.</p></div></div>
         <form id="run-form">
           <fieldset id="run-fields" class="form-fields">
           <div class="form-layout">
             <div class="form-sections">
-              <section class="panel form-panel"><div class="section-number">01</div><h2>Workload</h2><p class="muted">Describe outcomes and order. The agents resolve implementation details.</p>
+              <section id="reuse-scenario-fields" class="panel form-panel" hidden><h2>Existing scenario</h2><label>Scenario<select id="reuse-scenario"><option value="">Select a previously executed scenario</option></select></label><p class="muted" id="reuse-scenario-help">Only scenarios generated and executed through this UI are listed. Review the prefilled settings before starting a new execution.</p></section>
+              <section id="workload-fields" class="panel form-panel"><div class="section-number">01</div><h2>Workload</h2><p class="muted">Describe outcomes and order. The agents resolve implementation details.</p>
                 <div class="grid two">
                   <label>Workload name<input name="workload_name" required pattern="[a-z][a-z0-9_]*" placeholder="e.g. productivity_review" autocomplete="off"><small>Unused lowercase scenario identifier.</small></label>
                   <label>Scenario author<input name="scenario_author" required placeholder="Author name"></label>
@@ -60,7 +62,7 @@
                   <label>Profiles directory<input name="profiles_dir" id="profiles-dir" required placeholder="Select the verified profile directory"></label>
                 </div>
                 <div class="grid two">
-                  <label>DUT profile<div class="inline"><select name="profile" id="profiles" required><option value="">Select a DUT profile</option></select><button type="button" id="load-profiles" class="quiet">Load</button></div><small>No DUT is selected automatically.</small></label>
+                  <label>DUT profile<div class="inline"><select name="profile" id="profiles" required><option value="">Select a DUT profile</option></select><button type="button" id="load-profiles" class="quiet">Load</button></div><small id="profile-selection-help">No DUT is selected automatically.</small></label>
                   <label>Execution mode<select name="execution_mode" id="execution-mode"><option value="prepare">Prepare files only</option><option value="run_now">Run now</option><option value="schedule">Schedule only</option><option value="both">Schedule and run now</option></select></label>
                   <label>Run type<select name="run_type" required><option value="">Select measurement intent</option><option value="Perf">Perf</option><option value="Power">Power</option></select></label>
                   <label>Iterations<input name="iterations" type="number" min="1" step="1" value="1" required><small>Iterations of the workload row.</small></label>
@@ -92,14 +94,14 @@
                 <label>Model override<input name="model" placeholder="Inherit Agency model"><small>Validated against the actual session. Child agents retain their own runtime settings.</small></label>
               </div></details>
             </div>
-            <aside class="panel form-aside"><div class="eyebrow">YOUR PIPELINE</div><h3>From intent to evidence</h3><ol class="steps"><li>Define and clarify</li><li>Review the CSV spec</li><li>Generate the workload</li><li>Prepare, schedule or run</li><li>Inspect the results</li></ol><p>The CSV still requires your approval before generation.</p><div id="new-environment" class="muted"></div><button id="start-factory" class="primary full" type="submit">Start AI Factory</button></aside>
+            <aside class="panel form-aside"><div class="eyebrow">YOUR PIPELINE</div><div id="creation-help"><h3>From intent to evidence</h3><ol class="steps"><li>Define and clarify</li><li>Review the CSV spec</li><li>Generate the workload</li><li>Prepare, schedule or run</li><li>Inspect the results</li></ol><p>The CSV still requires your approval before generation.</p></div><div id="reuse-help" hidden><h3>Execute an existing scenario</h3><ol class="steps"><li>Select a scenario</li><li>Review execution settings</li><li>Execute and collect results</li></ol><p>Specification and generation are skipped. This creates a separate run with fresh execution results.</p><p>New isolated testplan and task names are generated unless explicitly overridden.</p></div><div id="new-environment" class="muted"></div><button id="start-factory" class="primary full" type="submit">Start AI Factory</button></aside>
           </div>
           </fieldset>
         </form>
       </section>
 
       <section id="view-workspace" class="view" hidden>
-        <div class="page-heading run-heading"><div><div class="eyebrow" id="run-label">FACTORY RUN</div><h1 id="run-title">Factory run</h1><p id="run-subtitle"></p></div><div class="run-controls"><span id="run-status"></span><button id="reuse" class="quiet">Reuse inputs</button><button id="stop" class="quiet" title="Stop Agency only; remote work and schedules are not cancelled">Stop session</button></div></div>
+        <div class="page-heading run-heading"><div><div class="eyebrow" id="run-label">FACTORY RUN</div><h1 id="run-title">Factory run</h1><p id="run-subtitle"></p></div><div class="run-controls"><span id="run-status"></span><button id="reuse-scenario-run" class="primary" hidden>Reuse scenario</button><button id="reuse" class="quiet">Reuse inputs</button><button id="stop" class="quiet" title="Stop Agency only; remote work and schedules are not cancelled">Stop session</button></div></div>
         <nav class="run-pipeline panel" aria-label="Factory progress"><ol id="pipeline"></ol></nav>
         <div id="run-feedback" class="run-feedback" role="status" hidden></div>
         <section id="issue-section" aria-label="Needs attention" hidden><h2>Needs attention</h2><div id="issues" aria-live="polite" aria-relevant="additions text"></div></section>

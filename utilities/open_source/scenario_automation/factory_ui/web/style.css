@@ -189,6 +189,7 @@
 #notice{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
 #notice>span{min-width:0;overflow-wrap:anywhere}
 #notice>button{flex-shrink:0;font-size:12px;padding:2px 8px}
+.page-heading:has(#reuse-scenario-open){flex-wrap:wrap}
 .plot-expand{display:block;width:100%;padding:0;border:1px solid transparent;background:transparent;cursor:zoom-in}
 .plot-expand:hover{background:transparent}
 .plot-expand-hint{display:block;text-align:right;font-size:11px;font-weight:400;color:var(--muted);padding:4px 8px}

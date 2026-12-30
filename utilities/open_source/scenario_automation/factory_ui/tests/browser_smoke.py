@@ -600,7 +600,61 @@ CHECK = r'''
   check(document.querySelectorAll(".attention-card").length===1,"Answering a question silently cleared the blocker");
   await selectRun(completedRun.id);
   check(document.querySelector("#issue-section").hidden,"Another run's error leaked into this run");
-  return {run:state.run.id,questions:"passed",csv:"passed",results:"passed",direct_start:"passed",declutter:"passed",theme:"passed",stage_timers:"passed",attention:"passed"};
+  {
+    const originalApi=api, reuseLaunches=[], reuseReviews=[];
+    const previousInputs={workload_name:"existing_scenario",workload_definition:"Existing definition",
+      scenario_author:"Existing author",platform:"Windows",profile:"fixture",profiles_dir:PROFILE,
+      execution_mode:"run_now",run_type:"Power",iterations:2,runs_per_trigger:3,email_enabled:false,
+      config_path:"previous-config.json",task_name:"previous-task",testplan_name:"previous-plan"};
+    api=async(path,body)=>{
+      if(path==="/api/scenarios") return [{run_id:"source-fixture",name:"existing_scenario",
+        inputs:previousInputs,unavailable_reason:null}];
+      if(path==="/api/reuse-review") {
+        reuseReviews.push(body);return {review_id:"reuse-reviewed",inputs:body.inputs};
+      }
+      if(path==="/api/runs" && body?.review_id==="reuse-reviewed") {
+        reuseLaunches.push(body);
+        await new Promise(resolve=>setTimeout(resolve,100));
+        return completedRun;
+      }
+      if(path==="/api/review") throw new Error("Reuse incorrectly called the scenario creation review");
+      return originalApi(path,body);
+    };
+    try {
+      await openReuseScenario();
+      check(state.view==="new" && document.querySelector("#workload-fields").hidden
+        && document.querySelector("#start-factory").disabled,"Reuse did not require a scenario selection");
+      document.querySelector("#reuse-scenario").value="source-fixture";
+      await selectReuseScenario();
+      check(form.elements.iterations.value==="2" && form.elements.runs_per_trigger.value==="3"
+        && form.elements.profile.value==="fixture" && form.elements.execution_mode.value==="run_now",
+        "Reuse did not prefill the selected scenario's execution settings");
+      check(!form.elements.config_path.value && !form.elements.task_name.value && !form.elements.testplan_name.value,
+        "Reuse inherited old execution artifact destinations");
+      form.elements.iterations.value="4";form.dispatchEvent(new Event("input",{bubbles:true}));
+      const first=startFactory();await startFactory();await first;
+      check(reuseReviews.length===1 && reuseLaunches.length===1
+        && reuseReviews[0].source_run_id==="source-fixture" && reuseReviews[0].inputs.iterations===4
+        && reuseReviews[0].inputs.workload_name==="existing_scenario",
+        "Reuse lost edited settings, recreated the scenario, or launched twice");
+      const savedRun=state.run, savedEvents=state.timingEvents, savedRequests=state.requests;
+      state.run={...state.run,reuse:{source_run_id:"source-fixture"},stage:"execution",status:"working",
+        inputs:previousInputs,results:[],analysis:null,attention:{}};
+      state.timingEvents=[];state.requests=[];state.pipelineKey="";
+      renderPipeline();
+      check(["specification","generation"].every(stage=>
+        document.querySelector(`[data-stage="${stage}"] .step-state`).textContent==="reused"
+        && document.querySelector(`[data-stage-time="${stage}"]`).textContent==="Existing scenario"),
+        "Reuse pipeline still asks for specification or generation");
+      state.run=savedRun;state.timingEvents=savedEvents;state.requests=savedRequests;state.pipelineKey="";
+      renderWorkspace();
+      document.querySelector('[data-view="new"]').click();
+      check(!state.reuseMode && !document.querySelector("#workload-fields").hidden
+        && form.elements.workload_name.required && !form.elements.workload_name.readOnly,
+        "Switching back to New run kept execution-only reuse validation");
+    } finally {api=originalApi;scenarioMode(false);}
+  }
+  return {run:state.run.id,questions:"passed",csv:"passed",results:"passed",direct_start:"passed",reuse_scenario:"passed",declutter:"passed",theme:"passed",stage_timers:"passed",attention:"passed"};
 })()
 '''
 
@@ -612,6 +666,7 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="hobl-factory-browser-") as directory:
         root = Path(directory)
+        (root / "fixture.ini").write_text("[global]\n")
         repo = Path(__file__).resolve().parents[5]
         app = Factory(repo, root / "data", demo_only=True)
         app.probe()

@@ -106,6 +106,152 @@ class InputTests(Fixture):
         self.assertNotIn("scenario_author", agent_inputs(self.inputs))
 
 
+class ReuseTests(Fixture):
+    def completed_scenario(self):
+        run = self.run_record(execution_mode="run_now")
+        approved = self.approved_file(run)
+        self.app.bridge(run["id"], "artifact", {"path": str(approved), "kind": "spec"})
+        folder = self.repo / "scenarios" / "windows" / "sample_workload"
+        folder.mkdir(parents=True)
+        for name in ("__init__.py", "sample_workload.py", "sample_workload.json", "default_params.py"):
+            path = folder / name
+            path.write_text("{}" if name.endswith(".json") else "# Existing generated scenario\n")
+            self.app.bridge(run["id"], "artifact", {"path": str(path), "kind": "code"})
+        self.app.store.update(run["id"], status="finished", stage_status={"generation": "finished", "execution": "finished"})
+        result = {
+            "workload": "sample_workload", "profile": "explicit_dut", "plan_id": 41, "scenario_id": 51,
+            "iterations": 1, "completed_iterations": 1, "status": "pass", "tools": ["perf_utc"],
+            "result_dir": str(self.repo), "source": "Existing completed invocation",
+        }
+        self.app.bridge(run["id"], "execution_result", result)
+        return self.app.store.get(run["id"]), result
+
+    def start_reuse(self, source, transport, **changes):
+        self.app.demo_only = False
+        self.app.agency = "mock-agency"
+        transport.return_value.closed = False
+        transport.return_value.turn_lock.locked.return_value = False
+        review = self.app.review(source["inputs"] | changes, source_run_id=source["id"])
+        return self.app.start(review["review_id"]), review
+
+    def test_only_ui_generated_executed_scenarios_are_listed_and_missing_files_are_explicit(self):
+        self.run_record()
+        source, _ = self.completed_scenario()
+        scenarios = self.app.reusable_scenarios()
+        self.assertEqual([item["run_id"] for item in scenarios], [source["id"]])
+        self.assertIsNone(scenarios[0]["unavailable_reason"])
+        (self.repo / "scenarios" / "windows" / "sample_workload" / "default_params.py").unlink()
+        self.assertIn("missing", self.app.reusable_scenarios()[0]["unavailable_reason"])
+        with self.assertRaises(ValueError):
+            self.app.review(source["inputs"], source_run_id=source["id"])
+
+    def test_reuse_starts_executor_once_with_new_settings_and_isolated_results(self):
+        source, _ = self.completed_scenario()
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            self.app.review(source["inputs"])
+        with patch("server.AgencySession") as transport:
+            run, review = self.start_reuse(source, transport, iterations=3, runs_per_trigger=2, tools="perf_utc")
+            self.assertEqual(self.app.start(review["review_id"])["id"], run["id"])
+            transport.assert_called_once_with(self.app, run["id"], agent_name="workload-execute")
+            for _ in range(50):
+                if transport.return_value.prompt.called:
+                    break
+                time.sleep(0.01)
+            prompt = transport.return_value.prompt.call_args.args[0]
+            self.assertIn('"workload": "sample_workload"', prompt)
+            self.assertIn('"iterations": 3', prompt)
+            self.assertIn("Do not invoke specgen, workloadgen", prompt)
+            self.assertEqual(run["stage"], "execution")
+            self.assertEqual(run["reuse"]["source_run_id"], source["id"])
+            self.assertEqual(run["results"], [])
+            self.assertEqual(run["device"], {})
+            self.assertIsNone(run["analysis"])
+            self.assertNotEqual(run["id"], source["id"])
+            self.assertIn("_reuse_", run["inputs"]["testplan_name"])
+            self.app.bridge(run["id"], "stage", {
+                "agent": "workload-execute", "stage": "execution", "status": "working",
+            })
+            self.assertEqual(self.app.store.get(source["id"])["results"], source["results"])
+            self.assertEqual(len(self.app.reusable_scenarios()), 1)
+            session = transport.return_value
+        session.closed = True
+        with patch("server.AgencySession") as transport:
+            repeated, _ = self.start_reuse(source, transport, iterations=2)
+            self.assertNotEqual(repeated["id"], run["id"])
+            self.assertEqual(repeated["inputs"]["workload_name"], run["inputs"]["workload_name"])
+            self.assertNotEqual(repeated["inputs"]["testplan_name"], run["inputs"]["testplan_name"])
+            self.assertEqual(repeated["results"], [])
+
+    def test_reuse_rejects_identity_changes_and_files_changed_after_review(self):
+        source, _ = self.completed_scenario()
+        self.app.demo_only = False
+        with self.assertRaisesRegex(ValueError, "cannot change"):
+            self.app.review(source["inputs"] | {"workload_name": "other"}, source_run_id=source["id"])
+        with self.assertRaisesRegex(ValueError, "profile does not exist"):
+            self.app.review(source["inputs"] | {"profile": "missing"}, source_run_id=source["id"])
+        review = self.app.review(source["inputs"], source_run_id=source["id"])
+        path = self.repo / "scenarios" / "windows" / "sample_workload" / "sample_workload.py"
+        path.write_text("# Changed after review\n")
+        self.app.demo_only = False
+        self.app.agency = "mock-agency"
+        with patch("server.AgencySession") as transport, self.assertRaisesRegex(ValueError, "changed after selection"):
+            self.app.start(review["review_id"])
+        transport.assert_not_called()
+        self.assertEqual(len(self.app.store.runs()), 1)
+
+    def test_completed_idle_source_session_is_retired_but_active_turn_is_not(self):
+        source, _ = self.completed_scenario()
+        self.app.demo_only = False
+        self.app.agency = "mock-agency"
+        previous = AgencySession(self.app, source["id"], agent_name="workload-execute")
+        self.app.sessions[source["id"]] = previous
+        previous.turn_lock.acquire()
+        review = self.app.review(source["inputs"], source_run_id=source["id"])
+        with patch("server.AgencySession") as transport:
+            with self.assertRaisesRegex(ValueError, "session is already open"):
+                self.app.start(review["review_id"])
+            transport.assert_not_called()
+        self.assertFalse(previous.closed)
+        previous.turn_lock.release()
+        with patch("server.AgencySession") as transport:
+            transport.return_value.closed = False
+            run = self.app.start(review["review_id"])
+        self.assertTrue(previous.closed)
+        self.assertEqual(run["reuse"]["source_run_id"], source["id"])
+
+    def test_reuse_blocks_regeneration_old_invocations_and_late_source_changes(self):
+        source, previous = self.completed_scenario()
+        with patch("server.AgencySession") as transport:
+            run, _ = self.start_reuse(source, transport)
+            for tool, args in (
+                ("review_spec", {}),
+                ("stage", {"stage": "generation", "agent": "workloadgen", "status": "working"}),
+                ("stage", {"stage": "specification", "agent": "specgen", "status": "working"}),
+            ):
+                with self.subTest(tool=tool, args=args), self.assertRaisesRegex(ValueError, "execution and results only"):
+                    self.app.bridge(run["id"], tool, args)
+            with self.assertRaisesRegex(ValueError, "new invocation"):
+                self.app.bridge(run["id"], "execution_result", previous)
+            path = self.repo / "scenarios" / "windows" / "sample_workload" / "sample_workload.py"
+            path.write_text("# Changed after startup\n")
+            with self.assertRaisesRegex(ValueError, "files changed"):
+                self.app.bridge(run["id"], "stage", {
+                    "stage": "execution", "agent": "workload-execute", "status": "working",
+                })
+
+    def test_reuse_requires_original_approval_and_never_accepts_demo_or_unexecuted_sources(self):
+        source, _ = self.completed_scenario()
+        for change in ({"demo": True}, {"results": []}, {"approved_spec": None}):
+            original = {key: source[key] for key in change}
+            self.app.store.update(source["id"], **change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.app.review(source["inputs"], source_run_id=source["id"])
+            self.app.store.update(source["id"], **original)
+        Path(source["approved_spec"]["destination"]).write_text("Changed specification")
+        with self.assertRaisesRegex(ValueError, "specification changed"):
+            self.app.review(source["inputs"], source_run_id=source["id"])
+
+
 class SpecTests(Fixture):
     def test_multiline_payload_is_exact(self):
         literal = 'Type literal text "quotes "" and commas,\r\n\ttrailing  "'
@@ -1154,6 +1300,26 @@ class HttpTests(Fixture):
         status, downloaded = self.request(f"/api/artifact?run_id={run['id']}&id={artifact['id']}&download=1")
         self.assertEqual(status, 200)
         self.assertEqual(downloaded, content)
+
+    def test_scenario_reuse_endpoints_require_authentication_and_exact_selection(self):
+        self.assertEqual(self.request("/api/scenarios")[0], 401)
+        self.assertEqual(self.request("/api/reuse-review", {
+            "source_run_id": "selected", "inputs": self.inputs,
+        })[0], 401)
+        self.auth()
+        self.assertEqual(self.request("/api/scenarios"), (200, []))
+        with patch.object(self.app, "review", return_value={"review_id": "reviewed"}) as review:
+            for body in (
+                {"source_run_id": None, "inputs": self.inputs},
+                {"source_run_id": "selected", "inputs": self.inputs, "workload": "other"},
+                {"inputs": self.inputs},
+            ):
+                self.assertEqual(self.request("/api/reuse-review", body)[0], 400)
+            review.assert_not_called()
+            self.assertEqual(self.request("/api/reuse-review", {
+                "source_run_id": "selected", "inputs": self.inputs,
+            })[0], 200)
+            review.assert_called_once_with(self.inputs, source_run_id="selected")
 
     def test_recovery_endpoints_require_authentication_and_exact_reviewed_inputs(self):
         data = {"run_id": "selected", "directory": str(self.root), "confirmed": True}
